@@ -553,7 +553,8 @@ async function fetchMessagesForProvider({
     since,
     cursor,
     config,
-    signal
+    signal,
+    onBatch
 }: {
     providerId: OtpProviderId;
     recipient: string;
@@ -561,10 +562,11 @@ async function fetchMessagesForProvider({
     cursor?: string | undefined;
     config: Record<string, string>;
     signal?: AbortSignal | undefined;
+    onBatch?: ((batch: { messages: InboundOtpMessage[]; nextCursor?: string | undefined }) => Promise<boolean> | boolean) | undefined;
 }): Promise<Result<{ messages: InboundOtpMessage[]; nextCursor?: string | undefined }, NangoError>> {
     switch (providerId) {
         case 'imap':
-            return imapClient.fetchSince({ recipient, since, cursor, config, signal });
+            return imapClient.fetchSince({ recipient, since, cursor, config, signal, onBatch });
         case 'jmap':
             return jmapClient.fetchSince({ recipient, since, cursor, config, signal });
         case 'sms-gate':
@@ -598,6 +600,28 @@ export async function runOtpPollingLoop({
     let cursor: string | undefined;
     let consecutiveFailures = 0;
 
+    const ingestBatchMessages = async (batchMessages: InboundOtpMessage[]): Promise<string | null> => {
+        for (const message of batchMessages) {
+            if (Date.now() >= deadlineMs || signal?.aborted) {
+                break;
+            }
+            const outcome = await ingestInboundOtpMessage({
+                store,
+                environmentId: challenge.environmentId,
+                message,
+                clockSkewMs: settings.clockSkewMs,
+                transport: 'poll'
+            });
+            if (outcome === 'stored' || outcome === 'already_resolved') {
+                const code = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
+                if (code) {
+                    return code;
+                }
+            }
+        }
+        return store.consumeOtp(challenge.environmentId, challenge.challengeId);
+    };
+
     while (Date.now() < deadlineMs && !signal?.aborted) {
         const existingCode = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
         if (existingCode) {
@@ -615,6 +639,22 @@ export async function runOtpPollingLoop({
 
         let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
         let fetchResult: Awaited<ReturnType<FetchMessagesFn>> | null = null;
+        let resolvedCode: string | null = null;
+
+        const onBatch = async (batch: { messages: InboundOtpMessage[]; nextCursor?: string | undefined }): Promise<boolean> => {
+            if (batch.nextCursor) {
+                cursor = batch.nextCursor;
+            }
+            if (Date.now() >= deadlineMs || attemptController.signal.aborted) {
+                return true;
+            }
+            const code = await ingestBatchMessages(batch.messages);
+            if (code) {
+                resolvedCode = code;
+                return true;
+            }
+            return Date.now() >= deadlineMs || attemptController.signal.aborted;
+        };
 
         try {
             const timeoutPromise = new Promise<null>((resolve) => {
@@ -631,7 +671,8 @@ export async function runOtpPollingLoop({
                     since,
                     cursor,
                     config: settings.clientConfig,
-                    signal: attemptController.signal
+                    signal: attemptController.signal,
+                    onBatch
                 }),
                 timeoutPromise
             ]);
@@ -642,11 +683,21 @@ export async function runOtpPollingLoop({
             signal?.removeEventListener('abort', onCallerAbort);
         }
 
+        // Return immediately if an earlier completed batch already resolved the OTP,
+        // even if a subsequent batch failed or hit the deadline.
+        if (resolvedCode) {
+            return Ok(resolvedCode);
+        }
+
         if (signal?.aborted || fetchResult === null || Date.now() >= deadlineMs) {
             break;
         }
 
         if (fetchResult.isErr()) {
+            const lateCode = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
+            if (lateCode) {
+                return Ok(lateCode);
+            }
             consecutiveFailures += 1;
             const jitter = Math.floor(Math.random() * 250);
             const delayMs = Math.min(MAX_POLL_BACKOFF_MS, settings.pollIntervalMs * 2 ** Math.min(consecutiveFailures, 4) + jitter);
@@ -666,22 +717,10 @@ export async function runOtpPollingLoop({
         consecutiveFailures = 0;
         cursor = fetchResult.value.nextCursor ?? cursor;
 
-        for (const message of fetchResult.value.messages) {
-            if (Date.now() >= deadlineMs || signal?.aborted) {
-                break;
-            }
-            const outcome = await ingestInboundOtpMessage({
-                store,
-                environmentId: challenge.environmentId,
-                message,
-                clockSkewMs: settings.clockSkewMs,
-                transport: 'poll'
-            });
-            if (outcome === 'stored' || outcome === 'already_resolved') {
-                const code = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
-                if (code) {
-                    return Ok(code);
-                }
+        if (fetchResult.value.messages.length > 0) {
+            const batchCode = await ingestBatchMessages(fetchResult.value.messages);
+            if (batchCode) {
+                return Ok(batchCode);
             }
         }
 

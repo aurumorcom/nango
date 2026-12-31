@@ -531,6 +531,68 @@ describe('otp auth helpers', () => {
             }
             expect(aborted).toBe(true);
         });
+
+        it('returns OTP resolved by an earlier onBatch delivery even if a later batch fails', async () => {
+            const kv = new InMemoryKVStore();
+            const store = new OtpChallengeStore(kv);
+            const ch = await store.createChallenge({
+                environmentId: 7,
+                providerConfigKey: 'test-otp',
+                connectionId: 'c1',
+                channel: 'email',
+                providerId: 'imap',
+                transportMode: 'poll',
+                recipient: 'alice@example.com',
+                timeoutMs: 5_000
+            });
+            if (ch.isErr()) throw ch.error;
+
+            const fetchMessages = vi.fn().mockImplementation(
+                async ({
+                    onBatch
+                }: {
+                    onBatch?: (batch: { messages: InboundOtpMessage[]; nextCursor?: string | undefined }) => Promise<boolean> | boolean;
+                }) => {
+                    await onBatch?.({
+                        nextCursor: '42:50',
+                        messages: [
+                            {
+                                provider: 'imap',
+                                channel: 'email',
+                                messageId: 'batch-1-otp',
+                                recipient: 'alice@example.com',
+                                body: 'Your code is 908172',
+                                receivedAt: new Date().toISOString()
+                            }
+                        ]
+                    });
+                    // Simulate later batch failing after batch 1 already delivered a valid OTP
+                    return Err(new NangoError('otp_client_error'));
+                }
+            );
+
+            const res = await runOtpPollingLoop({
+                store,
+                challenge: ch.value,
+                settings: {
+                    channel: 'email',
+                    providerId: 'imap',
+                    transportMode: 'poll',
+                    timeoutMs: 5_000,
+                    pollIntervalMs: 1_000,
+                    clockSkewMs: 10_000,
+                    otpPattern: '\\b(\\d{4,8})\\b',
+                    clientConfig: {}
+                },
+                fetchMessages
+            });
+
+            expect(res.isOk()).toBe(true);
+            if (res.isOk()) {
+                expect(res.value).toBe('908172');
+            }
+            expect(fetchMessages).toHaveBeenCalledTimes(1);
+        });
     });
 
     describe('verifyOtpAndExchangeToken & refreshOtpCredentials', () => {

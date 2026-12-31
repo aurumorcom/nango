@@ -201,6 +201,98 @@ describe('imap.client fetchSince', () => {
         }
     });
 
+    it('delivers each batch via onBatch before fetching next batch and stops early on match', async () => {
+        const uids = Array.from({ length: 60 }, (_, i) => i + 1);
+        const fetchedRanges: number[][] = [];
+        const deliveredCursors: Array<string | undefined> = [];
+
+        const client = createMockImapClient({
+            search: vi.fn().mockResolvedValue(uids),
+            fetch: vi.fn(async function* (range: number[] | string, query: Record<string, unknown>) {
+                if (Array.isArray(range)) {
+                    fetchedRanges.push(range);
+                    if (query['source']) {
+                        yield { uid: 1, source: Buffer.from('Subject: OTP\r\n\r\nCode 135790') };
+                        return;
+                    }
+                    for (const uid of range) {
+                        yield {
+                            uid,
+                            envelope: { to: [{ address: uid === 1 ? 'alice@example.com' : 'bob@example.com' }] },
+                            internalDate: new Date('2026-01-01T10:00:00.000Z')
+                        };
+                    }
+                }
+            })
+        });
+
+        const res = await fetchSince(
+            {
+                recipient: 'alice@example.com',
+                since: new Date('2026-01-01T09:59:00.000Z'),
+                config: baseConfig,
+                onBatch: (batch) => {
+                    deliveredCursors.push(batch.nextCursor);
+                    return batch.messages.length > 0;
+                }
+            },
+            () => client
+        );
+
+        expect(deliveredCursors).toEqual(['42:50']);
+        // Only batch 1 metadata [1..50] and batch 1 source [1]; batch 2 [51..60] never fetched
+        expect(fetchedRanges).toHaveLength(2);
+        expect(res.isOk()).toBe(true);
+        if (res.isOk()) {
+            expect(res.value.nextCursor).toBe('42:50');
+        }
+    });
+
+    it('delivers completed batch 1 to onBatch even if batch 2 fetch throws', async () => {
+        const uids = Array.from({ length: 60 }, (_, i) => i + 1);
+        const deliveredMessages: string[] = [];
+
+        const client = createMockImapClient({
+            search: vi.fn().mockResolvedValue(uids),
+            fetch: vi.fn(async function* (range: number[] | string, query: Record<string, unknown>) {
+                if (Array.isArray(range) && range[0] === 51) {
+                    throw new Error('connection reset during batch 2');
+                }
+                if (query['source']) {
+                    yield { uid: 10, source: Buffer.from('Subject: OTP\r\n\r\nCode 246810') };
+                    return;
+                }
+                if (Array.isArray(range)) {
+                    for (const uid of range) {
+                        yield {
+                            uid,
+                            envelope: { to: [{ address: uid === 10 ? 'alice@example.com' : 'bob@example.com' }] },
+                            internalDate: new Date('2026-01-01T10:00:00.000Z')
+                        };
+                    }
+                }
+            })
+        });
+
+        const res = await fetchSince(
+            {
+                recipient: 'alice@example.com',
+                since: new Date('2026-01-01T09:59:00.000Z'),
+                config: baseConfig,
+                onBatch: (batch) => {
+                    for (const msg of batch.messages) {
+                        deliveredMessages.push(msg.body);
+                    }
+                    return false;
+                }
+            },
+            () => client
+        );
+
+        expect(res.isErr()).toBe(true);
+        expect(deliveredMessages).toEqual(['Code 246810']);
+    });
+
     it('uses incremental UID search when cursor uidValidity matches and resets when it changes', async () => {
         const searchMatching = vi.fn().mockResolvedValue([12]);
         const matchingClient = createMockImapClient({ search: searchMatching });

@@ -13,6 +13,11 @@ export interface ImapFetchSinceArgs {
     cursor?: string | undefined;
     config: Record<string, string>;
     signal?: AbortSignal | undefined;
+    /**
+     * Optional per-batch delivery callback invoked after each bounded batch finishes
+     * (both metadata and matching sources). Returning `true` stops draining immediately.
+     */
+    onBatch?: ((batch: ImapFetchSinceResult) => Promise<boolean> | boolean) | undefined;
 }
 
 export interface ImapFetchSinceResult {
@@ -223,7 +228,7 @@ function formatAddressList(list?: Array<{ address?: string }>): string | undefin
  * the server search, and callers perform exact millisecond filtering via `matchesChallengeFilters`.
  */
 export async function fetchSince(
-    { recipient, since, cursor, config, signal }: ImapFetchSinceArgs,
+    { recipient, since, cursor, config, signal, onBatch }: ImapFetchSinceArgs,
     clientFactory: ImapClientFactory = defaultClientFactory
 ): Promise<Result<ImapFetchSinceResult, NangoError>> {
     const host = config['imapHost']?.trim();
@@ -309,13 +314,14 @@ export async function fetchSince(
         for (let offset = 0; offset < sortedUids.length && !signal?.aborted; offset += MAX_CANDIDATE_UIDS) {
             const batchUids = sortedUids.slice(offset, offset + MAX_CANDIDATE_UIDS);
             const candidates: CandidateMeta[] = [];
+            let batchMaxUid = maxUid;
 
             for await (const meta of client.fetch(batchUids, { envelope: true, internalDate: true, uid: true }, { uid: true })) {
                 if (signal?.aborted) {
                     break;
                 }
-                if (meta.uid > maxUid) {
-                    maxUid = meta.uid;
+                if (meta.uid > batchMaxUid) {
+                    batchMaxUid = meta.uid;
                 }
 
                 const rawDate = meta.internalDate ?? meta.envelope?.date ?? new Date();
@@ -342,7 +348,12 @@ export async function fetchSince(
                 });
             }
 
-            if (candidates.length > 0 && !signal?.aborted) {
+            if (signal?.aborted) {
+                break;
+            }
+
+            const batchMessages: InboundOtpMessage[] = [];
+            if (candidates.length > 0) {
                 const metaByUid = new Map(candidates.map((c) => [c.uid, c]));
                 const matchingUids = candidates.map((c) => c.uid);
 
@@ -354,7 +365,7 @@ export async function fetchSince(
                     if (!meta) {
                         continue;
                     }
-                    messages.push({
+                    batchMessages.push({
                         provider: 'imap',
                         channel: 'email',
                         messageId: meta.messageId,
@@ -365,6 +376,23 @@ export async function fetchSince(
                         receivedAt: meta.receivedAt
                     });
                 }
+            }
+
+            if (signal?.aborted) {
+                break;
+            }
+
+            // Advance cursor only after both metadata and matching sources for the batch succeeded.
+            maxUid = batchMaxUid;
+            const batchCursor = `${uidValidity}:${maxUid}`;
+
+            if (onBatch) {
+                const shouldStop = await onBatch({ messages: batchMessages, nextCursor: batchCursor });
+                if (shouldStop) {
+                    return Ok({ messages: [], nextCursor: batchCursor });
+                }
+            } else if (batchMessages.length > 0) {
+                messages.push(...batchMessages);
             }
         }
 
