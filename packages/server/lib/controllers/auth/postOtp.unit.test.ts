@@ -142,17 +142,17 @@ vi.mock('../../hooks/hooks.js', () => ({
 }));
 
 function makeReqRes(body: Record<string, unknown>) {
-    const reqEmitter = new EventEmitter();
-    const req = Object.assign(reqEmitter, {
+    const req = {
         body,
         query: { public_key: '11111111-1111-4111-8111-111111111111', connection_id: 'conn-1' },
         params: { providerConfigKey: 'test-otp' },
         audit: {}
-    }) as unknown as Request;
+    } as unknown as Request;
 
     const send = vi.fn();
     const status = vi.fn().mockReturnValue({ send });
-    const res = {
+    const resEmitter = new EventEmitter();
+    const res = Object.assign(resEmitter, {
         locals: {
             account: { id: 1, uuid: 'acc-uuid' },
             environment: { id: 10, uuid: 'env-uuid', name: 'prod' },
@@ -161,7 +161,7 @@ function makeReqRes(body: Record<string, unknown>) {
         writableEnded: false,
         status,
         send
-    } as unknown as Response;
+    }) as unknown as Response;
 
     return { req, res, status, send };
 }

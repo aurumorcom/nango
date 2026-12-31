@@ -290,6 +290,7 @@ export class OtpChallengeStore {
         connectionId: string;
         channel: OtpChannel;
         providerId: OtpProviderId;
+        transportMode?: OtpTransportMode | undefined;
         recipient: string;
         senderFilter?: string | undefined;
         subjectPattern?: string | undefined;
@@ -311,6 +312,7 @@ export class OtpChallengeStore {
             connectionId: args.connectionId,
             channel: args.channel,
             providerId: args.providerId,
+            transportMode: args.transportMode,
             recipient: normalizedRecipient.value,
             senderFilter: args.senderFilter,
             subjectPattern: args.subjectPattern,
@@ -431,14 +433,14 @@ export class OtpChallengeStore {
             return null;
         }
 
-        await this.kv.delete(pendingKey(environmentId, current.channel, current.recipient));
+        await this.kv.deleteIfValueEquals(pendingKey(environmentId, current.channel, current.recipient), challengeId);
         return this.decryptCode(current.encryptedCode);
     }
 
     public async cleanupChallenge(challenge: Pick<OtpChallengeRecord, 'environmentId' | 'challengeId' | 'channel' | 'recipient'>): Promise<void> {
         await Promise.all([
             this.kv.delete(challengeKey(challenge.environmentId, challenge.challengeId)),
-            this.kv.delete(pendingKey(challenge.environmentId, challenge.channel, challenge.recipient))
+            this.kv.deleteIfValueEquals(pendingKey(challenge.environmentId, challenge.channel, challenge.recipient), challenge.challengeId)
         ]);
     }
 
@@ -467,6 +469,19 @@ export class OtpChallengeStore {
     }
 }
 
+function isTransportAllowed(challengeMode: OtpTransportMode | undefined, deliveryTransport: 'webhook' | 'poll' | 'stream' | undefined): boolean {
+    if (!challengeMode || !deliveryTransport) {
+        return true;
+    }
+    if (deliveryTransport === 'webhook') {
+        return challengeMode === 'webhook' || challengeMode === 'webhook_and_poll';
+    }
+    if (deliveryTransport === 'poll') {
+        return challengeMode === 'poll' || challengeMode === 'webhook_and_poll';
+    }
+    return challengeMode === 'stream';
+}
+
 /**
  * Shared ingestion pipeline for both push webhooks and polling clients.
  */
@@ -474,12 +489,14 @@ export async function ingestInboundOtpMessage({
     store,
     environmentId,
     message,
-    clockSkewMs = DEFAULT_CLOCK_SKEW_MS
+    clockSkewMs = DEFAULT_CLOCK_SKEW_MS,
+    transport
 }: {
     store: OtpChallengeStore;
     environmentId: number;
     message: InboundOtpMessage;
     clockSkewMs?: number;
+    transport?: 'webhook' | 'poll' | 'stream' | undefined;
 }): Promise<IngestOtpOutcome> {
     const challenge = await store.getPendingChallenge(environmentId, message.channel, message.recipient);
     if (!challenge) {
@@ -488,6 +505,10 @@ export async function ingestInboundOtpMessage({
 
     if (challenge.status !== 'pending') {
         return 'already_resolved';
+    }
+
+    if (message.provider !== challenge.providerId || !isTransportAllowed(challenge.transportMode, transport)) {
+        return 'filtered_out';
     }
 
     const isFirstSeen = await store.markMessageSeen(environmentId, message.provider, message.messageId);
@@ -583,16 +604,45 @@ export async function runOtpPollingLoop({
             return Ok(existingCode);
         }
 
-        const fetchResult = await fetchMessages({
-            providerId: settings.providerId,
-            recipient: challenge.recipient,
-            since,
-            cursor,
-            config: settings.clientConfig,
-            signal
-        });
+        const remainingBeforeFetchMs = deadlineMs - Date.now();
+        if (remainingBeforeFetchMs <= 0) {
+            break;
+        }
 
-        if (signal?.aborted) {
+        const attemptController = new AbortController();
+        const onCallerAbort = () => attemptController.abort();
+        signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        let fetchResult: Awaited<ReturnType<FetchMessagesFn>> | null = null;
+
+        try {
+            const timeoutPromise = new Promise<null>((resolve) => {
+                deadlineTimer = setTimeout(() => {
+                    attemptController.abort();
+                    resolve(null);
+                }, remainingBeforeFetchMs);
+            });
+
+            fetchResult = await Promise.race([
+                fetchMessages({
+                    providerId: settings.providerId,
+                    recipient: challenge.recipient,
+                    since,
+                    cursor,
+                    config: settings.clientConfig,
+                    signal: attemptController.signal
+                }),
+                timeoutPromise
+            ]);
+        } finally {
+            if (deadlineTimer) {
+                clearTimeout(deadlineTimer);
+            }
+            signal?.removeEventListener('abort', onCallerAbort);
+        }
+
+        if (signal?.aborted || fetchResult === null || Date.now() >= deadlineMs) {
             break;
         }
 
@@ -617,11 +667,15 @@ export async function runOtpPollingLoop({
         cursor = fetchResult.value.nextCursor ?? cursor;
 
         for (const message of fetchResult.value.messages) {
+            if (Date.now() >= deadlineMs || signal?.aborted) {
+                break;
+            }
             const outcome = await ingestInboundOtpMessage({
                 store,
                 environmentId: challenge.environmentId,
                 message,
-                clockSkewMs: settings.clockSkewMs
+                clockSkewMs: settings.clockSkewMs,
+                transport: 'poll'
             });
             if (outcome === 'stored' || outcome === 'already_resolved') {
                 const code = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
@@ -662,6 +716,10 @@ export async function waitForOtpCode({
     signal?: AbortSignal | undefined;
     fetchMessages?: FetchMessagesFn | undefined;
 }): Promise<Result<string, NangoError>> {
+    if (settings.transportMode === 'stream') {
+        return Err(new NangoError('unsupported_otp_transport', { message: 'OTP stream transport is not implemented' }));
+    }
+
     if (settings.transportMode === 'webhook') {
         while (Date.now() < challenge.expiresAtMs && !signal?.aborted) {
             const code = await store.consumeOtp(challenge.environmentId, challenge.challengeId);

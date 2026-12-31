@@ -58,6 +58,7 @@ export type ImapClientFactory = (options: {
 const DEFAULT_IMAP_PORT = 993;
 const DEFAULT_IMAP_MAILBOX = 'INBOX';
 const DEFAULT_IMAP_TIMEOUT_MS = 15_000;
+const MAX_CANDIDATE_UIDS = 50;
 
 function defaultClientFactory(options: Parameters<ImapClientFactory>[0]): ImapClientLike {
     return new ImapFlow(options) as unknown as ImapClientLike;
@@ -88,29 +89,118 @@ function stripHtmlTags(html: string): string {
         .trim();
 }
 
-function extractBodyFromRawSource(source?: Buffer): string {
+function parseMimeHeaders(headerBlock: string): Record<string, string> {
+    const unfolded = headerBlock.replace(/\r?\n[ \t]+/g, ' ');
+    const headers: Record<string, string> = {};
+    for (const line of unfolded.split(/\r?\n/)) {
+        const colonIdx = line.indexOf(':');
+        if (colonIdx === -1) {
+            continue;
+        }
+        const key = line.slice(0, colonIdx).trim().toLowerCase();
+        const value = line.slice(colonIdx + 1).trim();
+        if (key) {
+            headers[key] = value;
+        }
+    }
+    return headers;
+}
+
+function decodeQuotedPrintable(input: string): Buffer {
+    const normalized = input.replace(/=\r?\n/g, '');
+    const bytes: number[] = [];
+    for (let i = 0; i < normalized.length; i += 1) {
+        if (normalized[i] === '=' && i + 2 < normalized.length && /^[0-9A-Fa-f]{2}$/.test(normalized.slice(i + 1, i + 3))) {
+            bytes.push(Number.parseInt(normalized.slice(i + 1, i + 3), 16));
+            i += 2;
+        } else {
+            bytes.push(normalized.charCodeAt(i) & 0xff);
+        }
+    }
+    return Buffer.from(bytes);
+}
+
+function decodeTransferEncoding(rawBody: string, transferEncoding?: string, contentType?: string): string {
+    const encoding = transferEncoding?.trim().toLowerCase();
+    const charsetMatch = contentType?.match(/charset=["']?([^;"'\s]+)/i);
+    const rawCharset = charsetMatch?.[1]?.trim().toLowerCase();
+    const bufferEncoding: BufferEncoding =
+        rawCharset === 'latin1' || rawCharset === 'iso-8859-1' || rawCharset === 'ascii' ? (rawCharset === 'ascii' ? 'ascii' : 'latin1') : 'utf8';
+
+    if (encoding === 'base64') {
+        const cleaned = rawBody.replace(/\s+/g, '');
+        return Buffer.from(cleaned, 'base64').toString(bufferEncoding);
+    }
+    if (encoding === 'quoted-printable') {
+        return decodeQuotedPrintable(rawBody).toString(bufferEncoding);
+    }
+    return rawBody;
+}
+
+function collectMimeTextParts(rawEntity: string, plainParts: string[], htmlParts: string[], depth = 0): void {
+    if (depth > 8) {
+        return;
+    }
+    const splitMatch = rawEntity.match(/\r?\n\r?\n/);
+    if (!splitMatch || splitMatch.index === undefined) {
+        const trimmed = rawEntity.trim();
+        if (trimmed) {
+            plainParts.push(trimmed);
+        }
+        return;
+    }
+
+    const headers = parseMimeHeaders(rawEntity.slice(0, splitMatch.index));
+    const body = rawEntity.slice(splitMatch.index + splitMatch[0].length);
+    const contentType = headers['content-type'] ?? '';
+    const transferEncoding = headers['content-transfer-encoding'];
+
+    if (/^multipart\//i.test(contentType)) {
+        const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+        const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
+        if (boundary) {
+            const sections = body.split(`--${boundary}`);
+            // Skip preamble (index 0) and stop at closing delimiter `--`
+            for (let i = 1; i < sections.length; i += 1) {
+                const section = sections[i]!;
+                if (section.startsWith('--')) {
+                    break;
+                }
+                const cleaned = section.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+                collectMimeTextParts(cleaned, plainParts, htmlParts, depth + 1);
+            }
+            return;
+        }
+    }
+
+    const decoded = decodeTransferEncoding(body, transferEncoding, contentType).trim();
+    if (!decoded) {
+        return;
+    }
+
+    if (/^text\/html/i.test(contentType)) {
+        htmlParts.push(stripHtmlTags(decoded));
+    } else if (/^text\/plain/i.test(contentType) || !contentType) {
+        plainParts.push(/<[a-z][\s\S]*>/i.test(decoded) ? stripHtmlTags(decoded) : decoded);
+    }
+}
+
+export function extractBodyFromRawSource(source?: Buffer): string {
     if (!source || source.length === 0) {
         return '';
     }
     const raw = source.toString('utf8');
+    const plainParts: string[] = [];
+    const htmlParts: string[] = [];
+    collectMimeTextParts(raw, plainParts, htmlParts);
 
-    // Simple MIME split: prefer text/plain part, fall back to stripped text/html, then raw body after headers
-    const plainMatch = raw.match(/Content-Type:\s*text\/plain[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([\s\S]*?)(?:\r?\n--|$)/i);
-    if (plainMatch?.[1]) {
-        return plainMatch[1].trim();
+    if (plainParts.length > 0) {
+        return plainParts.join('\n').trim();
     }
-
-    const htmlMatch = raw.match(/Content-Type:\s*text\/html[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([\s\S]*?)(?:\r?\n--|$)/i);
-    if (htmlMatch?.[1]) {
-        return stripHtmlTags(htmlMatch[1]);
+    if (htmlParts.length > 0) {
+        return htmlParts.join('\n').trim();
     }
-
-    const headerBodySplit = raw.split(/\r?\n\r?\n/);
-    const body = headerBodySplit.length > 1 ? headerBodySplit.slice(1).join('\n\n') : raw;
-    if (/<[a-z][\s\S]*>/i.test(body)) {
-        return stripHtmlTags(body);
-    }
-    return body.trim();
+    return '';
 }
 
 function formatAddressList(list?: Array<{ address?: string }>): string | undefined {
@@ -192,34 +282,78 @@ export async function fetchSince(
         }
 
         let maxUid = canUseCursor ? parsedCursor.lastUid : 0;
-        const messages: InboundOtpMessage[] = [];
+        const normalizedTarget = recipient.trim().toLowerCase();
+        const sinceMs = since.getTime();
 
-        for await (const msg of client.fetch(uids, { envelope: true, internalDate: true, uid: true, source: true }, { uid: true })) {
+        // Bound candidate batch to the newest UIDs and fetch metadata before downloading full bodies
+        const boundedUids = [...uids].sort((a, b) => a - b).slice(-MAX_CANDIDATE_UIDS);
+
+        interface CandidateMeta {
+            uid: number;
+            messageId: string;
+            recipient: string;
+            sender?: string | undefined;
+            subject?: string | undefined;
+            receivedAt: string;
+        }
+        const candidates: CandidateMeta[] = [];
+
+        for await (const meta of client.fetch(boundedUids, { envelope: true, internalDate: true, uid: true }, { uid: true })) {
             if (signal?.aborted) {
                 break;
             }
-            if (msg.uid > maxUid) {
-                maxUid = msg.uid;
+            if (meta.uid > maxUid) {
+                maxUid = meta.uid;
             }
 
-            const rawDate = msg.internalDate ?? msg.envelope?.date ?? new Date();
+            const rawDate = meta.internalDate ?? meta.envelope?.date ?? new Date();
             const receivedDate = rawDate instanceof Date ? rawDate : new Date(rawDate);
-            const receivedAt = Number.isNaN(receivedDate.getTime()) ? new Date().toISOString() : receivedDate.toISOString();
+            const receivedMs = receivedDate.getTime();
+            if (!Number.isNaN(receivedMs) && receivedMs < sinceMs) {
+                continue;
+            }
 
-            const messageId = msg.envelope?.messageId?.trim() || `${uidValidity}:${msg.uid}`;
-            const toAddress = formatAddressList(msg.envelope?.to) ?? recipient;
-            const fromAddress = formatAddressList(msg.envelope?.from);
+            const toAddresses = (meta.envelope?.to ?? [])
+                .map((entry) => entry.address?.trim().toLowerCase())
+                .filter((addr): addr is string => Boolean(addr));
+            if (toAddresses.length > 0 && !toAddresses.includes(normalizedTarget)) {
+                continue;
+            }
 
-            messages.push({
-                provider: 'imap',
-                channel: 'email',
-                messageId,
-                recipient: toAddress,
-                sender: fromAddress,
-                subject: msg.envelope?.subject,
-                body: extractBodyFromRawSource(msg.source),
-                receivedAt
+            candidates.push({
+                uid: meta.uid,
+                messageId: meta.envelope?.messageId?.trim() || `${uidValidity}:${meta.uid}`,
+                recipient: formatAddressList(meta.envelope?.to) ?? recipient,
+                sender: formatAddressList(meta.envelope?.from),
+                subject: meta.envelope?.subject,
+                receivedAt: Number.isNaN(receivedMs) ? new Date().toISOString() : receivedDate.toISOString()
             });
+        }
+
+        const messages: InboundOtpMessage[] = [];
+        if (candidates.length > 0 && !signal?.aborted) {
+            const metaByUid = new Map(candidates.map((c) => [c.uid, c]));
+            const matchingUids = candidates.map((c) => c.uid);
+
+            for await (const msg of client.fetch(matchingUids, { uid: true, source: true }, { uid: true })) {
+                if (signal?.aborted) {
+                    break;
+                }
+                const meta = metaByUid.get(msg.uid);
+                if (!meta) {
+                    continue;
+                }
+                messages.push({
+                    provider: 'imap',
+                    channel: 'email',
+                    messageId: meta.messageId,
+                    recipient: meta.recipient,
+                    sender: meta.sender,
+                    subject: meta.subject,
+                    body: extractBodyFromRawSource(msg.source),
+                    receivedAt: meta.receivedAt
+                });
+            }
         }
 
         return Ok({

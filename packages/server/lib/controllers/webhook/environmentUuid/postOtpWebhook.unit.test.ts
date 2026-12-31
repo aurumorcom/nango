@@ -33,6 +33,9 @@ vi.mock('@nangohq/shared', async () => {
 });
 
 const ENV_UUID = '11111111-1111-4111-8111-111111111111';
+const ENV_SUFFIX = ENV_UUID.replace(/-/g, '_').toUpperCase();
+const SMS_GATE_SECRET_ENV = `NANGO_OTP_SMS_GATE_SIGNING_KEY_${ENV_SUFFIX}`;
+const POSTAL_SECRET_ENV = `NANGO_OTP_POSTAL_SECRET_${ENV_SUFFIX}`;
 const SIGNING_KEY = 'super-secret-signing-key-1234';
 
 function signSmsGate(rawBody: string, timestamp: string, secret = SIGNING_KEY): string {
@@ -68,8 +71,8 @@ function makeReqRes({
 describe('postOtpWebhook', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        process.env['NANGO_OTP_SMS_GATE_SIGNING_KEY'] = SIGNING_KEY;
-        process.env['NANGO_OTP_POSTAL_WEBHOOK_SECRET'] = SIGNING_KEY;
+        process.env[SMS_GATE_SECRET_ENV] = SIGNING_KEY;
+        process.env[POSTAL_SECRET_ENV] = SIGNING_KEY;
         mockGetAccountContext.mockResolvedValue({
             environment: { id: 42, uuid: ENV_UUID },
             account: { id: 1, suspended_at: null }
@@ -79,6 +82,8 @@ describe('postOtpWebhook', () => {
     });
 
     afterEach(() => {
+        delete process.env[SMS_GATE_SECRET_ENV];
+        delete process.env[POSTAL_SECRET_ENV];
         delete process.env['NANGO_OTP_SMS_GATE_SIGNING_KEY'];
         delete process.env['NANGO_OTP_POSTAL_WEBHOOK_SECRET'];
     });
@@ -106,13 +111,14 @@ describe('postOtpWebhook', () => {
         expect(r2.status).toHaveBeenCalledWith(403);
     });
 
-    it('returns 401 when signing secret is missing, signature is invalid, or timestamp is stale', async () => {
-        delete process.env['NANGO_OTP_SMS_GATE_SIGNING_KEY'];
+    it('returns 401 when env-specific signing secret is missing (even if global fallback is set), signature is invalid, or timestamp is stale', async () => {
+        delete process.env[SMS_GATE_SECRET_ENV];
+        process.env['NANGO_OTP_SMS_GATE_SIGNING_KEY'] = SIGNING_KEY;
         const missing = makeReqRes({});
         await postOtpWebhook(missing.req, missing.res, vi.fn());
         expect(missing.status).toHaveBeenCalledWith(401);
 
-        process.env['NANGO_OTP_SMS_GATE_SIGNING_KEY'] = SIGNING_KEY;
+        process.env[SMS_GATE_SECRET_ENV] = SIGNING_KEY;
         const nowTs = String(Math.floor(Date.now() / 1000));
         const badSig = makeReqRes({
             body: { event: 'system:ping' },
@@ -157,6 +163,7 @@ describe('postOtpWebhook', () => {
         expect(status).toHaveBeenCalledWith(200);
         expect(send).toHaveBeenCalledWith({ received: 2 });
         expect(mockIngestInboundOtpMessage).toHaveBeenCalledTimes(2);
+        expect(mockIngestInboundOtpMessage).toHaveBeenCalledWith(expect.objectContaining({ transport: 'webhook' }));
     });
 
     it('returns 200 with received: 0 for ignored sms-gate events like system:ping', async () => {

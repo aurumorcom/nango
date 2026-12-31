@@ -78,8 +78,7 @@ function parsePostalPayload(body: unknown): InboundOtpMessage[] {
 function getWebhookSecret(provider: 'sms-gate' | 'postal', environmentUuid: string): string | null {
     const envSpecificKey =
         provider === 'sms-gate' ? `NANGO_OTP_SMS_GATE_SIGNING_KEY_${environmentUuid.replace(/-/g, '_').toUpperCase()}` : `NANGO_OTP_POSTAL_SECRET_${environmentUuid.replace(/-/g, '_').toUpperCase()}`;
-    const globalKey = provider === 'sms-gate' ? 'NANGO_OTP_SMS_GATE_SIGNING_KEY' : 'NANGO_OTP_POSTAL_WEBHOOK_SECRET';
-    return process.env[envSpecificKey]?.trim() || process.env[globalKey]?.trim() || null;
+    return process.env[envSpecificKey]?.trim() || null;
 }
 
 function verifyPostalSignature(secret: string, rawBody: string, headers: Record<string, string | string[] | undefined>): boolean {
@@ -170,7 +169,8 @@ export const postOtpWebhook = asyncWrapper<PostPublicOtpWebhook>(async (req, res
         await otpClient.ingestInboundOtpMessage({
             store,
             environmentId: environment.id,
-            message
+            message,
+            transport: 'webhook'
         });
     }
 

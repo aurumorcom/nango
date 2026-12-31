@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { fetchSince } from './imap.client.js';
+import { extractBodyFromRawSource, fetchSince } from './imap.client.js';
 
 import type { ImapClientLike } from './imap.client.js';
 
@@ -38,35 +38,51 @@ describe('imap.client fetchSince', () => {
         }
     });
 
-    it('uses SINCE search on first poll and extracts text/plain or stripped HTML', async () => {
-        const searchMock = vi.fn().mockResolvedValue([10, 11]);
+    it('uses SINCE search, fetches metadata first, and extracts text/plain or stripped HTML', async () => {
+        const searchMock = vi.fn().mockResolvedValue([10, 11, 12]);
         const logoutMock = vi.fn().mockResolvedValue(undefined);
+        const fetchMock = vi.fn(async function* (_range: number[] | string, query: Record<string, unknown>) {
+            if (query['source']) {
+                yield { uid: 10, source: Buffer.from('Subject: Your code\r\n\r\nYour verification code is 654321') };
+                yield {
+                    uid: 11,
+                    source: Buffer.from('Content-Type: text/html\r\n\r\n<html><body><p>Code: <b>112233</b></p></body></html>')
+                };
+                return;
+            }
+            yield {
+                uid: 10,
+                envelope: {
+                    messageId: '<m-10@example.com>',
+                    subject: 'Your code',
+                    from: [{ address: 'noreply@acme.test' }],
+                    to: [{ address: 'alice@example.com' }]
+                },
+                internalDate: new Date('2026-01-01T10:00:00.000Z')
+            };
+            yield {
+                uid: 11,
+                envelope: {
+                    subject: 'HTML code',
+                    from: [{ address: 'noreply@acme.test' }],
+                    to: [{ address: 'alice@example.com' }]
+                },
+                internalDate: new Date('2026-01-01T10:01:00.000Z')
+            };
+            yield {
+                uid: 12,
+                envelope: {
+                    subject: 'Other user',
+                    from: [{ address: 'noreply@acme.test' }],
+                    to: [{ address: 'bob@example.com' }]
+                },
+                internalDate: new Date('2026-01-01T10:02:00.000Z')
+            };
+        });
         const client = createMockImapClient({
             search: searchMock,
             logout: logoutMock,
-            fetch: vi.fn(async function* () {
-                yield {
-                    uid: 10,
-                    envelope: {
-                        messageId: '<m-10@example.com>',
-                        subject: 'Your code',
-                        from: [{ address: 'noreply@acme.test' }],
-                        to: [{ address: 'alice@example.com' }]
-                    },
-                    internalDate: new Date('2026-01-01T10:00:00.000Z'),
-                    source: Buffer.from('Subject: Your code\r\n\r\nYour verification code is 654321')
-                };
-                yield {
-                    uid: 11,
-                    envelope: {
-                        subject: 'HTML code',
-                        from: [{ address: 'noreply@acme.test' }],
-                        to: [{ address: 'alice@example.com' }]
-                    },
-                    internalDate: new Date('2026-01-01T10:01:00.000Z'),
-                    source: Buffer.from('Content-Type: text/html\r\n\r\n<html><body><p>Code: <b>112233</b></p></body></html>')
-                };
-            })
+            fetch: fetchMock
         });
 
         const since = new Date('2026-01-01T09:59:00.000Z');
@@ -81,9 +97,11 @@ describe('imap.client fetchSince', () => {
 
         expect(res.isOk()).toBe(true);
         expect(searchMock).toHaveBeenCalledWith({ since }, { uid: true });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock).toHaveBeenNthCalledWith(2, [10, 11], { uid: true, source: true }, { uid: true });
         expect(logoutMock).toHaveBeenCalledTimes(1);
         if (res.isOk()) {
-            expect(res.value.nextCursor).toBe('42:11');
+            expect(res.value.nextCursor).toBe('42:12');
             expect(res.value.messages).toHaveLength(2);
             expect(res.value.messages[0]?.messageId).toBe('<m-10@example.com>');
             expect(res.value.messages[0]?.body).toContain('654321');
@@ -91,6 +109,28 @@ describe('imap.client fetchSince', () => {
             expect(res.value.messages[1]?.body).toContain('112233');
             expect(res.value.messages[1]?.body).not.toContain('<b>');
         }
+    });
+
+    it('decodes base64 and quoted-printable MIME text parts', () => {
+        const b64Payload = Buffer.from('Your OTP code is 849201', 'utf8').toString('base64');
+        const b64Email = Buffer.from(
+            [
+                'Content-Type: multipart/alternative; boundary="bnd"',
+                '',
+                '--bnd',
+                'Content-Type: text/plain; charset=utf-8',
+                'Content-Transfer-Encoding: base64',
+                '',
+                b64Payload,
+                '--bnd--'
+            ].join('\r\n')
+        );
+        expect(extractBodyFromRawSource(b64Email)).toBe('Your OTP code is 849201');
+
+        const qpEmail = Buffer.from(
+            ['Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: quoted-printable', '', 'Code=3D77=\r\n4411'].join('\r\n')
+        );
+        expect(extractBodyFromRawSource(qpEmail)).toBe('Code=774411');
     });
 
     it('uses incremental UID search when cursor uidValidity matches and resets when it changes', async () => {

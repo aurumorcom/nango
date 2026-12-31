@@ -191,7 +191,7 @@ export async function fetchSince({ recipient, since, cursor, config, signal }: S
 
         for (const rawItem of rawItems) {
             if (rawItem && typeof rawItem === 'object' && (rawItem as SmsGateIncomingMessage).isEncrypted === true) {
-                return Err(new NangoError('otp_client_error', { message: 'SMS Gate returned an encrypted message; decryption is not supported' }));
+                continue;
             }
             const normalized = normalizeSmsGateInboxMessage(rawItem, recipient);
             if (normalized) {

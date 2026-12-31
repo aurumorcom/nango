@@ -103,7 +103,7 @@ export const postPublicOtpAuthorization = asyncWrapperWithEnvironment<PostPublic
             abortController.abort();
         }
     };
-    req.on('close', onRequestClose);
+    res.on('close', onRequestClose);
 
     try {
         logCtx =
@@ -190,6 +190,7 @@ export const postPublicOtpAuthorization = asyncWrapperWithEnvironment<PostPublic
             connectionId,
             channel: settings.channel,
             providerId: settings.providerId,
+            transportMode: settings.transportMode,
             recipient: body.recipient,
             senderFilter: settings.senderFilter,
             subjectPattern: settings.subjectPattern,
@@ -386,7 +387,7 @@ export const postPublicOtpAuthorization = asyncWrapperWithEnvironment<PostPublic
         }
         next(err);
     } finally {
-        req.removeListener('close', onRequestClose);
+        res.removeListener('close', onRequestClose);
         if (challengeStore && challenge) {
             await challengeStore.cleanupChallenge(challenge);
         }

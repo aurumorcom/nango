@@ -224,6 +224,7 @@ export interface OtpChallengeRecord {
     connectionId: string;
     channel: OtpChannel;
     providerId: OtpProviderId;
+    transportMode?: OtpTransportMode | undefined;
     recipient: string;
     senderFilter?: string | undefined;
     subjectPattern?: string | undefined;

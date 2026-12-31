@@ -130,7 +130,18 @@ describe('smsGate.client', () => {
             );
 
             vi.spyOn(axios, 'get').mockResolvedValueOnce({
-                data: [{ id: 'enc-1', isEncrypted: true, contentPreview: 'ciphertext' }]
+                data: [
+                    { id: 'enc-1', isEncrypted: true, contentPreview: 'ciphertext' },
+                    {
+                        id: 'in-3',
+                        type: 'SMS',
+                        sender: '+14155550002',
+                        recipient: '+14155559999',
+                        contentPreview: 'Readable OTP: 998811',
+                        isEncrypted: false,
+                        createdAt: '2026-01-01T12:02:00.000Z'
+                    }
+                ]
             });
             const encRes = await fetchSince({
                 recipient: '+14155559999',
@@ -140,9 +151,11 @@ describe('smsGate.client', () => {
                     gatewayJwt: 'jwt-tok'
                 }
             });
-            expect(encRes.isErr()).toBe(true);
-            if (encRes.isErr()) {
-                expect(encRes.error.type).toBe('otp_client_error');
+            expect(encRes.isOk()).toBe(true);
+            if (encRes.isOk()) {
+                expect(encRes.value.messages).toHaveLength(1);
+                expect(encRes.value.messages[0]?.messageId).toBe('in-3');
+                expect(encRes.value.messages[0]?.body).toBe('Readable OTP: 998811');
             }
         });
     });

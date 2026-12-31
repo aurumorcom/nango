@@ -16,7 +16,8 @@ import {
     OtpChallengeStore,
     refreshOtpCredentials,
     runOtpPollingLoop,
-    verifyOtpAndExchangeToken
+    verifyOtpAndExchangeToken,
+    waitForOtpCode
 } from './otp.js';
 
 import type { Config as ProviderConfig } from '../models/Provider.js';
@@ -393,6 +394,142 @@ describe('otp auth helpers', () => {
             if (res.isErr()) {
                 expect(res.error.type).toBe('otp_timeout');
             }
+        });
+
+        it('enforces provider and transport matching and preserves newer pending keys on cleanup', async () => {
+            const kv = new InMemoryKVStore();
+            const store = new OtpChallengeStore(kv);
+            const first = await store.createChallenge({
+                environmentId: 5,
+                providerConfigKey: 'test-otp',
+                connectionId: 'c1',
+                channel: 'sms',
+                providerId: 'sms-gate',
+                transportMode: 'poll',
+                recipient: '+14155550144',
+                timeoutMs: 60_000
+            });
+            if (first.isErr()) throw first.error;
+
+            // Webhook delivery rejected for poll-only challenge
+            expect(
+                await ingestInboundOtpMessage({
+                    store,
+                    environmentId: 5,
+                    transport: 'webhook',
+                    message: {
+                        provider: 'sms-gate',
+                        channel: 'sms',
+                        messageId: 'wh-blocked',
+                        recipient: '+14155550144',
+                        body: 'Code 123456',
+                        receivedAt: new Date().toISOString()
+                    }
+                })
+            ).toBe('filtered_out');
+
+            // Mismatched provider rejected
+            expect(
+                await ingestInboundOtpMessage({
+                    store,
+                    environmentId: 5,
+                    transport: 'poll',
+                    message: {
+                        provider: 'imap',
+                        channel: 'sms',
+                        messageId: 'wrong-prov',
+                        recipient: '+14155550144',
+                        body: 'Code 123456',
+                        receivedAt: new Date().toISOString()
+                    }
+                })
+            ).toBe('filtered_out');
+
+            // Simulate consumeOtp releasing pending key and a second challenge taking it
+            await store.recordReceivedOtp(5, first.value.challengeId, '654321', 'poll-ok');
+            expect(await store.consumeOtp(5, first.value.challengeId)).toBe('654321');
+            const second = await store.createChallenge({
+                environmentId: 5,
+                providerConfigKey: 'test-otp',
+                connectionId: 'c2',
+                channel: 'sms',
+                providerId: 'sms-gate',
+                transportMode: 'poll',
+                recipient: '+14155550144',
+                timeoutMs: 60_000
+            });
+            if (second.isErr()) throw second.error;
+
+            // Cleaning up first challenge must not delete second challenge's pending key
+            await store.cleanupChallenge(first.value);
+            const active = await store.getPendingChallenge(5, 'sms', '+14155550144');
+            expect(active?.challengeId).toBe(second.value.challengeId);
+        });
+
+        it('rejects stream transport and aborts hanging fetches at deadline', async () => {
+            const kv = new InMemoryKVStore();
+            const store = new OtpChallengeStore(kv);
+            const ch = await store.createChallenge({
+                environmentId: 6,
+                providerConfigKey: 'test-otp',
+                connectionId: 'c1',
+                channel: 'email',
+                providerId: 'imap',
+                transportMode: 'stream',
+                recipient: 'alice@example.com',
+                timeoutMs: 100
+            });
+            if (ch.isErr()) throw ch.error;
+
+            const streamRes = await waitForOtpCode({
+                store,
+                challenge: ch.value,
+                settings: {
+                    channel: 'email',
+                    providerId: 'imap',
+                    transportMode: 'stream',
+                    timeoutMs: 100,
+                    pollIntervalMs: 50,
+                    clockSkewMs: 10_000,
+                    otpPattern: '\\b(\\d{4,8})\\b',
+                    clientConfig: {}
+                }
+            });
+            expect(streamRes.isErr()).toBe(true);
+            if (streamRes.isErr()) {
+                expect(streamRes.error.type).toBe('unsupported_otp_transport');
+            }
+
+            let aborted = false;
+            const hangingFetch = vi.fn().mockImplementation(({ signal }: { signal?: AbortSignal }) => {
+                signal?.addEventListener('abort', () => {
+                    aborted = true;
+                });
+                return new Promise(() => {
+                    // intentionally never settles
+                });
+            });
+
+            const pollRes = await runOtpPollingLoop({
+                store,
+                challenge: { ...ch.value, transportMode: 'poll', expiresAtMs: Date.now() + 80 },
+                settings: {
+                    channel: 'email',
+                    providerId: 'imap',
+                    transportMode: 'poll',
+                    timeoutMs: 80,
+                    pollIntervalMs: 50,
+                    clockSkewMs: 10_000,
+                    otpPattern: '\\b(\\d{4,8})\\b',
+                    clientConfig: {}
+                },
+                fetchMessages: hangingFetch
+            });
+            expect(pollRes.isErr()).toBe(true);
+            if (pollRes.isErr()) {
+                expect(pollRes.error.type).toBe('otp_timeout');
+            }
+            expect(aborted).toBe(true);
         });
     });
 
