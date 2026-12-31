@@ -18,6 +18,7 @@ import appAuthController from './controllers/appAuth.controller.js';
 import { postPublicApiKeyAuthorization } from './controllers/auth/postApiKey.js';
 import { postPublicAwsSigV4Authorization } from './controllers/auth/postAwsSigV4.js';
 import { postPublicBasicAuthorization } from './controllers/auth/postBasic.js';
+import { postPublicOtpAuthorization } from './controllers/auth/postOtp.js';
 import { postPublicBillAuthorization } from './controllers/auth/postBill.js';
 import { postPublicJwtAuthorization } from './controllers/auth/postJwt.js';
 import { postPublicOauthOutboundAuthorization } from './controllers/auth/postOauthOutbound.js';
@@ -107,6 +108,7 @@ import { postSyncVariant } from './controllers/sync/postSyncVariant.js';
 import { postPublicTrigger } from './controllers/sync/postTrigger.js';
 import { putSyncConnectionFrequency } from './controllers/sync/putSyncConnectionFrequency.js';
 import { allPublicV1, requireV1Passthrough } from './controllers/v1/getV1.js';
+import { postOtpWebhook } from './controllers/webhook/environmentUuid/postOtpWebhook.js';
 import { postWebhook } from './controllers/webhook/environmentUuid/postWebhook.js';
 import { envs } from './env.js';
 import { acceptLanguageMiddleware } from './middleware/accept-language.middleware.js';
@@ -337,12 +339,14 @@ publicAPI
     .post(connectSessionOrPublicAuth, auditConnectionCreated, trackConnectionAuthorize('JWT'), postPublicJwtAuthorization);
 publicAPI.route('/auth/bill/:providerConfigKey').post(connectSessionOrPublicAuth, auditConnectionCreated, postPublicBillAuthorization);
 publicAPI.route('/auth/aws-sigv4/:providerConfigKey').post(connectSessionOrPublicAuth, auditConnectionCreated, postPublicAwsSigV4Authorization);
+publicAPI.route('/auth/otp/:providerConfigKey').post(connectSessionOrPublicAuth, auditConnectionCreated, postPublicOtpAuthorization);
 publicAPI
     .route('/auth/signature/:providerConfigKey')
     .post(connectSessionOrPublicAuth, auditConnectionCreated, trackConnectionAuthorize('SIGNATURE'), postPublicSignatureAuthorization);
 publicAPI.route('/auth/unauthenticated/:providerConfigKey').post(connectSessionOrPublicAuth, auditConnectionCreated, postPublicUnauthenticated);
 
 publicAPI.route('/webhook/:environmentUuid/:providerConfigKey').post(webhookIngressRateLimit, postWebhook).get(webhookIngressRateLimit, postWebhook);
+publicAPI.route('/webhook/otp/:environmentUuid/:provider').post(webhookIngressRateLimit, postOtpWebhook);
 
 publicAPI.use('/catalog', jsonContentTypeMiddleware);
 publicAPI.route('/catalog').get(envAuth, withEnvironmentTarget, getPublicCatalogProviders);

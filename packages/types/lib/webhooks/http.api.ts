@@ -16,3 +16,24 @@ export type PostPublicWebhook = ApiEndpoint<{
         | ApiError<'account_suspended'>;
     Success: any;
 }>;
+
+export type PostPublicOtpWebhook = ApiEndpoint<{
+    Audit: { kind: 'no-audit'; reason: 'non-auditable' };
+    Method: 'POST';
+    Path: '/webhook/otp/:environmentUuid/:provider';
+    Params: {
+        environmentUuid: string;
+        provider: string;
+    };
+    Error:
+        | ApiError<'invalid_uri_params'>
+        | ApiError<'unknown_environment'>
+        | ApiError<'account_suspended'>
+        | ApiError<'unknown_provider'>
+        | ApiError<'webhook_missing_secret'>
+        | ApiError<'webhook_invalid_signature'>
+        | ApiError<'webhook_invalid_payload'>;
+    Success: {
+        received: number;
+    };
+}>;

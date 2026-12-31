@@ -82,6 +82,7 @@ export interface AuthModes {
     Signature: 'SIGNATURE';
     InstallPlugin: 'INSTALL_PLUGIN';
     AwsSigV4: 'AWS_SIGV4';
+    Otp: 'OTP';
 }
 export type AuthModeType = AuthModes[keyof AuthModes];
 interface OAuth1Token {

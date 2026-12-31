@@ -37,7 +37,8 @@ export interface ConnectionConfig {
         | TwoStepCredentials
         | OAuth2ClientCredentials
         | SignatureCredentials
-        | AwsSigV4Credentials;
+        | AwsSigV4Credentials
+        | OtpCredentials;
 }
 
 export interface OAuthCredentialsOverride {
@@ -96,6 +97,14 @@ export interface AwsSigV4Credentials {
     type: 'AWS_SIGV4';
     role_arn: string;
     region?: string;
+}
+
+export interface OtpCredentials {
+    type: 'OTP';
+    recipient: string;
+    channel?: 'email' | 'sms';
+    params?: Record<string, string>;
+    metadata?: Record<string, unknown>;
 }
 
 // This one is sent by parent only

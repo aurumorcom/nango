@@ -117,7 +117,8 @@ export async function refreshOrTestCredentials(props: RefreshProps): Promise<Res
             case 'BILL':
             case 'TWO_STEP':
             case 'SIGNATURE':
-            case 'AWS_SIGV4': {
+            case 'AWS_SIGV4':
+            case 'OTP': {
                 res = await refreshCredentials(props, provider as RefreshableProvider);
                 break;
             }

@@ -50,6 +50,10 @@ export const formSchema: Record<AuthModeType, z.ZodObject> = {
     AWS_SIGV4: z.object({
         role_arn: z.string().min(1)
     }),
+    OTP: z.object({
+        recipient: z.string().min(1),
+        channel: z.enum(['email', 'sms']).optional()
+    }),
     CUSTOM: z.object({}),
     MCP_OAUTH2: z.object({}),
     MCP_OAUTH2_GENERIC: z.object({}),

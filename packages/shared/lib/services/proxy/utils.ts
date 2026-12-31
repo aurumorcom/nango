@@ -812,6 +812,17 @@ export function buildProxyHeaders({
             // so headers like x-amz-target are included in the canonical request's SignedHeaders.
             break;
         }
+        case 'OTP': {
+            const customHeader = config.provider && 'otp' in config.provider ? config.provider.otp?.proxy_header_authorization : undefined;
+            if (connection.credentials.token) {
+                if (customHeader) {
+                    headers[customHeader.toLowerCase()] = connection.credentials.token;
+                } else {
+                    headers['authorization'] = `Bearer ${connection.credentials.token}`;
+                }
+            }
+            break;
+        }
         case 'OAUTH1': {
             const credentials = connection.credentials;
             const consumerKey = integrationConfig?.oauth_client_id;

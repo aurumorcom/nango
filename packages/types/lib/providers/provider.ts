@@ -282,6 +282,38 @@ export interface ProviderAwsSigV4 extends BaseProvider {
     auth_mode: 'AWS_SIGV4';
 }
 
+export interface ProviderOtpConfig {
+    default_channel?: 'email' | 'sms' | undefined;
+    default_transport?: 'webhook' | 'poll' | 'webhook_and_poll' | 'stream' | undefined;
+    otp_pattern?: string | undefined;
+    sender_filter?: string | undefined;
+    subject_pattern?: string | undefined;
+    timeout_ms?: number | undefined;
+    poll_interval_ms?: number | undefined;
+    request_otp_url?: string | undefined;
+    request_otp_headers?: Record<string, string> | undefined;
+    request_otp_params?: Record<string, string> | undefined;
+    body_format?: 'json' | 'form' | undefined;
+    verify_otp_url: string;
+    verify_otp_headers?: Record<string, string> | undefined;
+    verify_otp_params?: Record<string, string> | undefined;
+    refresh_url?: string | undefined;
+    refresh_token_headers?: Record<string, string> | undefined;
+    refresh_token_params?: Record<string, string> | undefined;
+    token_response?: {
+        token: string;
+        token_expiration?: string | undefined;
+        token_expiration_strategy?: 'expireAt' | 'expireIn' | undefined;
+        refresh_token?: string | undefined;
+    };
+    proxy_header_authorization?: string | undefined;
+}
+
+export interface ProviderOtp extends BaseProvider {
+    auth_mode: 'OTP';
+    otp?: ProviderOtpConfig | undefined;
+}
+
 export interface ProviderApiKey extends BaseProvider {
     auth_mode: 'API_KEY';
 }
@@ -299,6 +331,7 @@ export type Provider =
     | ProviderTwoStep
     | ProviderSignature
     | ProviderAwsSigV4
+    | ProviderOtp
     | ProviderApiKey
     | ProviderBill
     | ProviderGithubApp
@@ -307,5 +340,12 @@ export type Provider =
     | ProviderMcpOAuth2Generic
     | ProviderInstallPlugin;
 
-export type RefreshableProvider = ProviderTwoStep | ProviderJwt | ProviderSignature | ProviderOAuth2 | ProviderMcpOAuth2Generic | ProviderAwsSigV4; // TODO: fix this type
+export type RefreshableProvider =
+    | ProviderTwoStep
+    | ProviderJwt
+    | ProviderSignature
+    | ProviderOAuth2
+    | ProviderMcpOAuth2Generic
+    | ProviderAwsSigV4
+    | ProviderOtp; // TODO: fix this type
 export type TestableProvider = ProviderApiKey; // TODO: fix this type

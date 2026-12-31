@@ -19,6 +19,7 @@ export interface AuthModes {
     MCP_OAUTH2_GENERIC: 'MCP_OAUTH2_GENERIC';
     InstallPlugin: 'INSTALL_PLUGIN';
     AwsSigV4: 'AWS_SIGV4';
+    Otp: 'OTP';
 }
 
 export type AuthModeType = AuthModes[keyof AuthModes];
@@ -197,6 +198,65 @@ export interface AwsSigV4Credentials extends CredentialsCommon {
     external_id?: string | undefined;
 }
 
+export type OtpChannel = 'email' | 'sms';
+
+export type OtpTransportMode = 'webhook' | 'poll' | 'webhook_and_poll' | 'stream';
+
+export type OtpProviderId = 'imap' | 'jmap' | 'postal' | 'sms-gate';
+
+export interface InboundOtpMessage {
+    provider: OtpProviderId;
+    channel: OtpChannel;
+    messageId: string;
+    recipient: string;
+    sender?: string | undefined;
+    subject?: string | undefined;
+    body: string;
+    receivedAt: string;
+}
+
+export type OtpChallengeStatus = 'pending' | 'received' | 'consumed' | 'expired' | 'failed';
+
+export interface OtpChallengeRecord {
+    challengeId: string;
+    environmentId: number;
+    providerConfigKey: string;
+    connectionId: string;
+    channel: OtpChannel;
+    providerId: OtpProviderId;
+    recipient: string;
+    senderFilter?: string | undefined;
+    subjectPattern?: string | undefined;
+    otpPattern?: string | undefined;
+    requestedAtMs: number;
+    expiresAtMs: number;
+    status: OtpChallengeStatus;
+    encryptedCode?: string | undefined;
+    matchedMessageId?: string | undefined;
+}
+
+export interface OtpIntegrationSettings {
+    channel: OtpChannel;
+    providerId: OtpProviderId;
+    transportMode: OtpTransportMode;
+    timeoutMs: number;
+    pollIntervalMs: number;
+    clockSkewMs: number;
+    otpPattern: string;
+    senderFilter?: string | undefined;
+    subjectPattern?: string | undefined;
+    clientConfig: Record<string, string>;
+}
+
+export interface OtpCredentials extends CredentialsCommon {
+    type: AuthModes['Otp'];
+    channel: OtpChannel;
+    recipient: string;
+    token?: string | undefined;
+    refresh_token?: string | undefined;
+    expires_at?: Date | undefined;
+}
+
 export interface CombinedOauth2AppCredentials extends CredentialsCommon {
     type: AuthModes['Custom'];
     app: AppCredentials;
@@ -220,7 +280,8 @@ export type RefreshableCredentials =
     | TwoStepCredentials
     | BillCredentials
     | SignatureCredentials
-    | AwsSigV4Credentials;
+    | AwsSigV4Credentials
+    | OtpCredentials;
 
 export type AllAuthCredentials =
     | OAuth1Credentials
@@ -238,6 +299,7 @@ export type AllAuthCredentials =
     | CombinedOauth2AppCredentials
     | SignatureCredentials
     | InstallPluginCredentials
-    | AwsSigV4Credentials;
+    | AwsSigV4Credentials
+    | OtpCredentials;
 
 export type ApiPublicAllAuthCredentials = ReplaceInObjectDeep<AllAuthCredentials, Date, string>;

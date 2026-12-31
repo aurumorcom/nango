@@ -14,6 +14,7 @@ import * as awsSigV4Client from '../auth/aws-sigv4.js';
 import * as billClient from '../auth/bill.js';
 import * as githubAppClient from '../auth/githubApp.js';
 import * as jwtClient from '../auth/jwt.js';
+import * as otpClient from '../auth/otp.js';
 import * as signatureClient from '../auth/signature.js';
 import { refreshMcpGenericCredentials } from '../clients/mcpGeneric.client.js';
 import { getFreshOAuth2Credentials } from '../clients/oauth2.client.js';
@@ -89,12 +90,14 @@ import type {
     OAuth1Credentials,
     OAuth2ClientCredentials,
     OAuth2Credentials,
+    OtpCredentials,
     Provider,
     ProviderBill,
     ProviderCustom,
     ProviderGithubApp,
     ProviderJwt,
     ProviderOAuth2,
+    ProviderOtp,
     ProviderSignature,
     ProviderTwoStep,
     SharedCredentials,
@@ -395,7 +398,8 @@ export class ConnectionService {
                 | BasicApiCredentials
                 | BillCredentials
                 | SignatureCredentials
-                | AwsSigV4Credentials;
+                | AwsSigV4Credentials
+                | OtpCredentials;
             connectionConfig?: ConnectionConfig;
             webhookUrlOverride?: string | null | undefined;
             config: ProviderConfig;
@@ -2457,6 +2461,7 @@ export class ConnectionService {
             | SignatureCredentials
             | CombinedOauth2AppCredentials
             | AwsSigV4Credentials
+            | OtpCredentials
         >
     > {
         if (providerClient.shouldUseProviderClient(providerConfig.provider)) {
@@ -2622,6 +2627,15 @@ export class ConnectionService {
             };
 
             return { success: true, error: null, response: refreshed };
+        } else if (provider.auth_mode === 'OTP') {
+            const refreshedResult = await otpClient.refreshOtpCredentials({
+                provider: provider as ProviderOtp,
+                credentials: connection.credentials as OtpCredentials
+            });
+            if (refreshedResult.isErr()) {
+                return { success: false, error: refreshedResult.error, response: null };
+            }
+            return { success: true, error: null, response: refreshedResult.value };
         } else if ((provider as any).auth_mode === 'MCP_OAUTH2_GENERIC') {
             const { success, error, response: creds } = await refreshMcpGenericCredentials({ connection, logCtx });
 

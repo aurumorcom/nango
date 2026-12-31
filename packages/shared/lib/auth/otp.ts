@@ -1,0 +1,880 @@
+import crypto from 'node:crypto';
+
+import { axiosInstance as axios, Err, getLogger, Ok, stringifyError } from '@nangohq/utils';
+
+import * as imapClient from '../clients/imap.client.js';
+import * as jmapClient from '../clients/jmap.client.js';
+import * as smsGateClient from '../clients/smsGate.client.js';
+import { assertSafeOAuthUrl, getOAuthAxiosRequestConfig } from '../services/proxy/outbound-policy.js';
+import { NangoError } from '../utils/error.js';
+
+import type { Config as ProviderConfig } from '../models/Provider.js';
+import type { EncryptionManager } from '../utils/encryption.manager.js';
+import type { KVStore } from '@nangohq/kvstore';
+import type {
+    InboundOtpMessage,
+    OtpChallengeRecord,
+    OtpChannel,
+    OtpCredentials,
+    OtpIntegrationSettings,
+    OtpProviderId,
+    OtpTransportMode,
+    ProviderOtp
+} from '@nangohq/types';
+import type { Result } from '@nangohq/utils';
+
+const logger = getLogger('otp-auth');
+
+const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 180_000;
+const DEFAULT_POLL_INTERVAL_MS = 3_000;
+const MIN_POLL_INTERVAL_MS = 1_000;
+const DEFAULT_CLOCK_SKEW_MS = 10_000;
+const DEFAULT_OTP_PATTERN = '\\b(\\d{4,8})\\b';
+const MAX_REGEX_LENGTH = 256;
+const DEDUP_TTL_MS = 5 * 60 * 1_000;
+const WEBHOOK_POLL_CHECK_MS = 250;
+const MAX_POLL_BACKOFF_MS = 15_000;
+
+const EMAIL_PROVIDERS = new Set<OtpProviderId>(['imap', 'jmap', 'postal']);
+const SMS_PROVIDERS = new Set<OtpProviderId>(['sms-gate']);
+
+const PROVIDER_TRANSPORTS: Record<OtpProviderId, Set<OtpTransportMode>> = {
+    imap: new Set(['poll', 'stream']),
+    jmap: new Set(['poll', 'stream']),
+    postal: new Set(['webhook']),
+    'sms-gate': new Set(['webhook', 'poll', 'webhook_and_poll'])
+};
+
+export type IngestOtpOutcome = 'stored' | 'duplicate' | 'no_pending_challenge' | 'filtered_out' | 'no_otp_found' | 'already_resolved';
+
+export interface OtpEncryptor {
+    shouldEncrypt(): boolean;
+    encryptSync(value: string): [string, string, string];
+    decryptSync(encrypted: string, iv: string, tag: string): string;
+}
+
+interface EncryptedOtpPayload {
+    v: 1;
+    c: string;
+    iv: string;
+    tag: string;
+}
+
+function getEnvNumber(name: string, fallback: number): number {
+    const raw = process.env[name];
+    if (!raw) {
+        return fallback;
+    }
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function validateRegex(pattern: string, label: string): Result<RegExp, NangoError> {
+    if (pattern.length > MAX_REGEX_LENGTH) {
+        return Err(new NangoError('invalid_otp_config', { message: `${label} exceeds maximum length of ${MAX_REGEX_LENGTH}` }));
+    }
+    try {
+        return Ok(new RegExp(pattern, 'i'));
+    } catch {
+        return Err(new NangoError('invalid_otp_config', { message: `${label} is not a valid regular expression` }));
+    }
+}
+
+export function isOtpProviderId(value: string): value is OtpProviderId {
+    return value === 'imap' || value === 'jmap' || value === 'postal' || value === 'sms-gate';
+}
+
+function isOtpChannel(value: string): value is OtpChannel {
+    return value === 'email' || value === 'sms';
+}
+
+function isOtpTransportMode(value: string): value is OtpTransportMode {
+    return value === 'webhook' || value === 'poll' || value === 'webhook_and_poll' || value === 'stream';
+}
+
+/**
+ * Parses and validates OTP integration settings from flat `config.custom` keys and provider defaults.
+ */
+export function getOtpSettings(config: ProviderConfig, provider: ProviderOtp, channelOverride?: OtpChannel): Result<OtpIntegrationSettings, NangoError> {
+    const custom = config.custom ?? {};
+    const otpConfig = provider.otp;
+
+    const rawProvider = custom['otpProvider']?.trim();
+    if (!rawProvider) {
+        return Err(new NangoError('missing_otp_provider'));
+    }
+    if (!isOtpProviderId(rawProvider)) {
+        return Err(new NangoError('invalid_otp_config', { message: `Unsupported OTP provider '${rawProvider}'` }));
+    }
+    const providerId: OtpProviderId = rawProvider;
+
+    const rawChannel = channelOverride ?? custom['otpChannel']?.trim() ?? otpConfig?.default_channel ?? (SMS_PROVIDERS.has(providerId) ? 'sms' : 'email');
+    if (!isOtpChannel(rawChannel)) {
+        return Err(new NangoError('invalid_otp_config', { message: `Invalid OTP channel '${rawChannel}'` }));
+    }
+    const channel: OtpChannel = rawChannel;
+
+    if (channel === 'email' && !EMAIL_PROVIDERS.has(providerId)) {
+        return Err(new NangoError('invalid_otp_config', { message: `Provider '${providerId}' does not support email OTP` }));
+    }
+    if (channel === 'sms' && !SMS_PROVIDERS.has(providerId)) {
+        return Err(new NangoError('invalid_otp_config', { message: `Provider '${providerId}' does not support SMS OTP` }));
+    }
+
+    const defaultTransportForProvider: OtpTransportMode = providerId === 'postal' ? 'webhook' : providerId === 'sms-gate' ? 'webhook_and_poll' : 'poll';
+    const rawTransport = custom['otpTransport']?.trim() ?? otpConfig?.default_transport ?? defaultTransportForProvider;
+    if (!isOtpTransportMode(rawTransport)) {
+        return Err(new NangoError('unsupported_otp_transport', { message: `Invalid OTP transport '${rawTransport}'` }));
+    }
+    const transportMode: OtpTransportMode = rawTransport;
+
+    if (!PROVIDER_TRANSPORTS[providerId].has(transportMode)) {
+        return Err(new NangoError('unsupported_otp_transport', { message: `Provider '${providerId}' does not support transport '${transportMode}'` }));
+    }
+
+    const defaultTimeout = getEnvNumber('NANGO_OTP_DEFAULT_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
+    const defaultPollInterval = getEnvNumber('NANGO_OTP_DEFAULT_POLL_INTERVAL_MS', DEFAULT_POLL_INTERVAL_MS);
+    const defaultClockSkew = getEnvNumber('NANGO_OTP_CLOCK_SKEW_MS', DEFAULT_CLOCK_SKEW_MS);
+
+    const rawTimeout = custom['otpTimeoutMs'] ? Number(custom['otpTimeoutMs']) : otpConfig?.timeout_ms ?? defaultTimeout;
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, MAX_TIMEOUT_MS) : Math.min(defaultTimeout, MAX_TIMEOUT_MS);
+
+    const rawPollInterval = custom['otpPollIntervalMs'] ? Number(custom['otpPollIntervalMs']) : otpConfig?.poll_interval_ms ?? defaultPollInterval;
+    const pollIntervalMs =
+        Number.isFinite(rawPollInterval) && rawPollInterval > 0
+            ? Math.max(rawPollInterval, MIN_POLL_INTERVAL_MS)
+            : Math.max(defaultPollInterval, MIN_POLL_INTERVAL_MS);
+
+    const rawClockSkew = custom['otpClockSkewMs'] ? Number(custom['otpClockSkewMs']) : defaultClockSkew;
+    const clockSkewMs = Number.isFinite(rawClockSkew) && rawClockSkew >= 0 ? rawClockSkew : defaultClockSkew;
+
+    const otpPattern = custom['otpPattern']?.trim() || otpConfig?.otp_pattern?.trim() || DEFAULT_OTP_PATTERN;
+    const otpPatternCheck = validateRegex(otpPattern, 'otpPattern');
+    if (otpPatternCheck.isErr()) {
+        return Err(otpPatternCheck.error);
+    }
+
+    const senderFilter = custom['otpSenderFilter']?.trim() || otpConfig?.sender_filter?.trim() || undefined;
+    const subjectPattern = custom['otpSubjectPattern']?.trim() || otpConfig?.subject_pattern?.trim() || undefined;
+    if (subjectPattern) {
+        const subjectCheck = validateRegex(subjectPattern, 'otpSubjectPattern');
+        if (subjectCheck.isErr()) {
+            return Err(subjectCheck.error);
+        }
+    }
+
+    return Ok({
+        channel,
+        providerId,
+        transportMode,
+        timeoutMs,
+        pollIntervalMs,
+        clockSkewMs,
+        otpPattern,
+        senderFilter,
+        subjectPattern,
+        clientConfig: { ...custom }
+    });
+}
+
+/**
+ * Normalizes an email address (trim + lowercase) or phone number (E.164 digits with leading '+').
+ */
+export function normalizeRecipient(channel: OtpChannel, raw: string): Result<string, NangoError> {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+        return Err(new NangoError('invalid_otp_recipient'));
+    }
+
+    if (channel === 'email') {
+        const normalized = trimmed.toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+            return Err(new NangoError('invalid_otp_recipient', { message: 'Invalid email recipient' }));
+        }
+        return Ok(normalized);
+    }
+
+    const digits = trimmed.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+        return Err(new NangoError('invalid_otp_recipient', { message: 'Invalid SMS phone number recipient' }));
+    }
+    return Ok(`+${digits}`);
+}
+
+/**
+ * Checks whether an inbound message matches a pending OTP challenge's channel, recipient,
+ * timestamp window, sender filter, and subject pattern.
+ */
+export function matchesChallengeFilters(message: InboundOtpMessage, challenge: OtpChallengeRecord, clockSkewMs = DEFAULT_CLOCK_SKEW_MS): boolean {
+    if (message.channel !== challenge.channel) {
+        return false;
+    }
+
+    const normalizedMsgRecipient = normalizeRecipient(challenge.channel, message.recipient);
+    if (normalizedMsgRecipient.isErr() || normalizedMsgRecipient.value !== challenge.recipient) {
+        return false;
+    }
+
+    const receivedAtMs = Date.parse(message.receivedAt);
+    if (Number.isNaN(receivedAtMs) || receivedAtMs < challenge.requestedAtMs - clockSkewMs) {
+        return false;
+    }
+
+    if (challenge.senderFilter) {
+        const sender = (message.sender ?? '').toLowerCase();
+        if (!sender.includes(challenge.senderFilter.toLowerCase())) {
+            return false;
+        }
+    }
+
+    if (challenge.subjectPattern) {
+        const subjectRegex = validateRegex(challenge.subjectPattern, 'subjectPattern');
+        if (subjectRegex.isErr()) {
+            return false;
+        }
+        if (!subjectRegex.value.test(message.subject ?? '')) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Extracts an OTP code from a message body using capture group 1 when present, or the full match.
+ */
+export function extractOtpCode(body: string, pattern = DEFAULT_OTP_PATTERN): string | null {
+    if (!body) {
+        return null;
+    }
+    const regexResult = validateRegex(pattern, 'otpPattern');
+    if (regexResult.isErr()) {
+        return null;
+    }
+    const match = regexResult.value.exec(body);
+    if (!match) {
+        return null;
+    }
+    const code = (match[1] ?? match[0])?.trim();
+    return code || null;
+}
+
+function challengeKey(environmentId: number, challengeId: string): string {
+    return `otp:challenge:${environmentId}:${challengeId}`;
+}
+
+function pendingKey(environmentId: number, channel: OtpChannel, recipient: string): string {
+    return `otp:pending:${environmentId}:${channel}:${recipient}`;
+}
+
+function dedupKey(environmentId: number, provider: OtpProviderId, messageId: string): string {
+    return `otp:dedup:${environmentId}:${provider}:${messageId}`;
+}
+
+/**
+ * Short-lived KV-backed store for OTP challenges and cross-transport message deduplication.
+ */
+export class OtpChallengeStore {
+    private readonly kv: KVStore;
+    private readonly encryptor?: OtpEncryptor | EncryptionManager | undefined;
+
+    constructor(kv: KVStore, encryptor?: OtpEncryptor | EncryptionManager) {
+        this.kv = kv;
+        this.encryptor = encryptor;
+    }
+
+    public async createChallenge(args: {
+        environmentId: number;
+        providerConfigKey: string;
+        connectionId: string;
+        channel: OtpChannel;
+        providerId: OtpProviderId;
+        recipient: string;
+        senderFilter?: string | undefined;
+        subjectPattern?: string | undefined;
+        otpPattern?: string | undefined;
+        timeoutMs: number;
+        nowMs?: number | undefined;
+    }): Promise<Result<OtpChallengeRecord, NangoError>> {
+        const normalizedRecipient = normalizeRecipient(args.channel, args.recipient);
+        if (normalizedRecipient.isErr()) {
+            return Err(normalizedRecipient.error);
+        }
+
+        const nowMs = args.nowMs ?? Date.now();
+        const challengeId = crypto.randomUUID();
+        const record: OtpChallengeRecord = {
+            challengeId,
+            environmentId: args.environmentId,
+            providerConfigKey: args.providerConfigKey,
+            connectionId: args.connectionId,
+            channel: args.channel,
+            providerId: args.providerId,
+            recipient: normalizedRecipient.value,
+            senderFilter: args.senderFilter,
+            subjectPattern: args.subjectPattern,
+            otpPattern: args.otpPattern,
+            requestedAtMs: nowMs,
+            expiresAtMs: nowMs + args.timeoutMs,
+            status: 'pending'
+        };
+
+        const pKey = pendingKey(args.environmentId, args.channel, normalizedRecipient.value);
+        const cKey = challengeKey(args.environmentId, challengeId);
+        const created = await this.kv.setNxWithCompanion({
+            mainKey: pKey,
+            companionKey: cKey,
+            value: challengeId,
+            companionValue: JSON.stringify(record),
+            ttlMs: args.timeoutMs
+        });
+
+        if (!created) {
+            return Err(new NangoError('otp_challenge_conflict'));
+        }
+
+        return Ok(record);
+    }
+
+    public async getPendingChallenge(environmentId: number, channel: OtpChannel, recipient: string): Promise<OtpChallengeRecord | null> {
+        const normalized = normalizeRecipient(channel, recipient);
+        if (normalized.isErr()) {
+            return null;
+        }
+        const challengeId = await this.kv.get(pendingKey(environmentId, channel, normalized.value));
+        if (!challengeId) {
+            return null;
+        }
+        return this.getChallengeById(environmentId, challengeId);
+    }
+
+    public async getChallengeById(environmentId: number, challengeId: string): Promise<OtpChallengeRecord | null> {
+        const raw = await this.kv.get(challengeKey(environmentId, challengeId));
+        if (!raw) {
+            return null;
+        }
+        try {
+            return JSON.parse(raw) as OtpChallengeRecord;
+        } catch {
+            return null;
+        }
+    }
+
+    public async markMessageSeen(environmentId: number, provider: OtpProviderId, messageId: string, ttlMs = DEDUP_TTL_MS): Promise<boolean> {
+        const key = dedupKey(environmentId, provider, messageId);
+        const existing = await this.kv.get(key);
+        if (existing !== null) {
+            return false;
+        }
+        await this.kv.set(key, '1', { canOverride: false, ttlMs });
+        return true;
+    }
+
+    public async recordReceivedOtp(environmentId: number, challengeId: string, code: string, messageId: string): Promise<boolean> {
+        const cKey = challengeKey(environmentId, challengeId);
+        const raw = await this.kv.get(cKey);
+        if (!raw) {
+            return false;
+        }
+
+        let current: OtpChallengeRecord;
+        try {
+            current = JSON.parse(raw) as OtpChallengeRecord;
+        } catch {
+            return false;
+        }
+
+        if (current.status !== 'pending') {
+            return false;
+        }
+
+        const remainingTtlMs = Math.max(1_000, current.expiresAtMs - Date.now());
+        const encryptedCode = this.encryptCode(code);
+        const updated: OtpChallengeRecord = {
+            ...current,
+            status: 'received',
+            encryptedCode,
+            matchedMessageId: messageId
+        };
+
+        return this.kv.setIfValueEquals(cKey, raw, JSON.stringify(updated), remainingTtlMs);
+    }
+
+    public async consumeOtp(environmentId: number, challengeId: string): Promise<string | null> {
+        const cKey = challengeKey(environmentId, challengeId);
+        const raw = await this.kv.get(cKey);
+        if (!raw) {
+            return null;
+        }
+
+        let current: OtpChallengeRecord;
+        try {
+            current = JSON.parse(raw) as OtpChallengeRecord;
+        } catch {
+            return null;
+        }
+
+        if (current.status !== 'received' || !current.encryptedCode) {
+            return null;
+        }
+
+        const remainingTtlMs = Math.max(1_000, current.expiresAtMs - Date.now());
+        const consumed: OtpChallengeRecord = {
+            ...current,
+            status: 'consumed',
+            encryptedCode: undefined
+        };
+
+        const transitioned = await this.kv.setIfValueEquals(cKey, raw, JSON.stringify(consumed), remainingTtlMs);
+        if (!transitioned) {
+            return null;
+        }
+
+        await this.kv.delete(pendingKey(environmentId, current.channel, current.recipient));
+        return this.decryptCode(current.encryptedCode);
+    }
+
+    public async cleanupChallenge(challenge: Pick<OtpChallengeRecord, 'environmentId' | 'challengeId' | 'channel' | 'recipient'>): Promise<void> {
+        await Promise.all([
+            this.kv.delete(challengeKey(challenge.environmentId, challenge.challengeId)),
+            this.kv.delete(pendingKey(challenge.environmentId, challenge.channel, challenge.recipient))
+        ]);
+    }
+
+    private encryptCode(code: string): string {
+        if (this.encryptor?.shouldEncrypt()) {
+            const [ciphertext, iv, tag] = this.encryptor.encryptSync(code);
+            const payload: EncryptedOtpPayload = { v: 1, c: ciphertext, iv, tag };
+            return JSON.stringify(payload);
+        }
+        return code;
+    }
+
+    private decryptCode(stored: string): string | null {
+        if (this.encryptor?.shouldEncrypt()) {
+            try {
+                const payload = JSON.parse(stored) as EncryptedOtpPayload;
+                if (payload?.v === 1 && payload.c && payload.iv && payload.tag) {
+                    return this.encryptor.decryptSync(payload.c, payload.iv, payload.tag);
+                }
+            } catch {
+                return null;
+            }
+            return null;
+        }
+        return stored;
+    }
+}
+
+/**
+ * Shared ingestion pipeline for both push webhooks and polling clients.
+ */
+export async function ingestInboundOtpMessage({
+    store,
+    environmentId,
+    message,
+    clockSkewMs = DEFAULT_CLOCK_SKEW_MS
+}: {
+    store: OtpChallengeStore;
+    environmentId: number;
+    message: InboundOtpMessage;
+    clockSkewMs?: number;
+}): Promise<IngestOtpOutcome> {
+    const challenge = await store.getPendingChallenge(environmentId, message.channel, message.recipient);
+    if (!challenge) {
+        return 'no_pending_challenge';
+    }
+
+    if (challenge.status !== 'pending') {
+        return 'already_resolved';
+    }
+
+    const isFirstSeen = await store.markMessageSeen(environmentId, message.provider, message.messageId);
+    if (!isFirstSeen) {
+        return 'duplicate';
+    }
+
+    if (!matchesChallengeFilters(message, challenge, clockSkewMs)) {
+        return 'filtered_out';
+    }
+
+    const code = extractOtpCode(message.body, challenge.otpPattern);
+    if (!code) {
+        return 'no_otp_found';
+    }
+
+    const stored = await store.recordReceivedOtp(environmentId, challenge.challengeId, code, message.messageId);
+    return stored ? 'stored' : 'already_resolved';
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+        if (signal?.aborted) {
+            resolve();
+            return;
+        }
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+async function fetchMessagesForProvider({
+    providerId,
+    recipient,
+    since,
+    cursor,
+    config,
+    signal
+}: {
+    providerId: OtpProviderId;
+    recipient: string;
+    since: Date;
+    cursor?: string | undefined;
+    config: Record<string, string>;
+    signal?: AbortSignal | undefined;
+}): Promise<Result<{ messages: InboundOtpMessage[]; nextCursor?: string | undefined }, NangoError>> {
+    switch (providerId) {
+        case 'imap':
+            return imapClient.fetchSince({ recipient, since, cursor, config, signal });
+        case 'jmap':
+            return jmapClient.fetchSince({ recipient, since, cursor, config, signal });
+        case 'sms-gate':
+            return smsGateClient.fetchSince({ recipient, since, cursor, config, signal });
+        case 'postal':
+            return Err(new NangoError('unsupported_otp_transport', { message: 'Postal only supports webhook transport' }));
+    }
+}
+
+export type FetchMessagesFn = typeof fetchMessagesForProvider;
+
+/**
+ * Polls the configured inbound provider until an OTP code arrives (via webhook or poll),
+ * the signal aborts, or the challenge timeout expires.
+ */
+export async function runOtpPollingLoop({
+    store,
+    challenge,
+    settings,
+    signal,
+    fetchMessages = fetchMessagesForProvider
+}: {
+    store: OtpChallengeStore;
+    challenge: OtpChallengeRecord;
+    settings: OtpIntegrationSettings;
+    signal?: AbortSignal | undefined;
+    fetchMessages?: FetchMessagesFn | undefined;
+}): Promise<Result<string, NangoError>> {
+    const deadlineMs = challenge.expiresAtMs;
+    const since = new Date(challenge.requestedAtMs - settings.clockSkewMs);
+    let cursor: string | undefined;
+    let consecutiveFailures = 0;
+
+    while (Date.now() < deadlineMs && !signal?.aborted) {
+        const existingCode = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
+        if (existingCode) {
+            return Ok(existingCode);
+        }
+
+        const fetchResult = await fetchMessages({
+            providerId: settings.providerId,
+            recipient: challenge.recipient,
+            since,
+            cursor,
+            config: settings.clientConfig,
+            signal
+        });
+
+        if (signal?.aborted) {
+            break;
+        }
+
+        if (fetchResult.isErr()) {
+            consecutiveFailures += 1;
+            const jitter = Math.floor(Math.random() * 250);
+            const delayMs = Math.min(MAX_POLL_BACKOFF_MS, settings.pollIntervalMs * 2 ** Math.min(consecutiveFailures, 4) + jitter);
+            const remainingMs = deadlineMs - Date.now();
+            if (remainingMs <= 0) {
+                break;
+            }
+            logger.warning('OTP poll attempt failed; retrying with backoff', {
+                providerId: settings.providerId,
+                errorType: fetchResult.error.type,
+                consecutiveFailures
+            });
+            await sleep(Math.min(delayMs, remainingMs), signal);
+            continue;
+        }
+
+        consecutiveFailures = 0;
+        cursor = fetchResult.value.nextCursor ?? cursor;
+
+        for (const message of fetchResult.value.messages) {
+            const outcome = await ingestInboundOtpMessage({
+                store,
+                environmentId: challenge.environmentId,
+                message,
+                clockSkewMs: settings.clockSkewMs
+            });
+            if (outcome === 'stored' || outcome === 'already_resolved') {
+                const code = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
+                if (code) {
+                    return Ok(code);
+                }
+            }
+        }
+
+        const afterTickCode = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
+        if (afterTickCode) {
+            return Ok(afterTickCode);
+        }
+
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs <= 0) {
+            break;
+        }
+        await sleep(Math.min(settings.pollIntervalMs, remainingMs), signal);
+    }
+
+    return Err(new NangoError('otp_timeout'));
+}
+
+/**
+ * Waits for an OTP code using the configured transport mode (`webhook`, `poll`, `webhook_and_poll`, or `stream`).
+ */
+export async function waitForOtpCode({
+    store,
+    challenge,
+    settings,
+    signal,
+    fetchMessages
+}: {
+    store: OtpChallengeStore;
+    challenge: OtpChallengeRecord;
+    settings: OtpIntegrationSettings;
+    signal?: AbortSignal | undefined;
+    fetchMessages?: FetchMessagesFn | undefined;
+}): Promise<Result<string, NangoError>> {
+    if (settings.transportMode === 'webhook') {
+        while (Date.now() < challenge.expiresAtMs && !signal?.aborted) {
+            const code = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
+            if (code) {
+                return Ok(code);
+            }
+            const remainingMs = challenge.expiresAtMs - Date.now();
+            if (remainingMs <= 0) {
+                break;
+            }
+            await sleep(Math.min(WEBHOOK_POLL_CHECK_MS, remainingMs), signal);
+        }
+        return Err(new NangoError('otp_timeout'));
+    }
+
+    return runOtpPollingLoop({ store, challenge, settings, signal, fetchMessages });
+}
+
+function encodeRequestBody(body: Record<string, unknown>, format: 'json' | 'form'): { data: string | Record<string, unknown>; contentType: string } {
+    if (format === 'form') {
+        const params = new URLSearchParams();
+        for (const [key, value] of Object.entries(body)) {
+            if (value !== undefined && value !== null) {
+                params.append(key, String(value));
+            }
+        }
+        return { data: params.toString(), contentType: 'application/x-www-form-urlencoded' };
+    }
+    return { data: body, contentType: 'application/json' };
+}
+
+function getByPath(obj: unknown, path?: string): unknown {
+    if (!obj || typeof obj !== 'object' || !path) {
+        return undefined;
+    }
+    return path.split('.').reduce<unknown>((acc, key) => {
+        if (acc && typeof acc === 'object' && key in (acc as Record<string, unknown>)) {
+            return (acc as Record<string, unknown>)[key];
+        }
+        return undefined;
+    }, obj);
+}
+
+/**
+ * Optionally triggers the target provider's OTP delivery endpoint (`provider.otp.request_otp_url`).
+ */
+export async function requestOtpCode({
+    provider,
+    settings,
+    recipient,
+    extraParams
+}: {
+    provider: ProviderOtp;
+    settings: OtpIntegrationSettings;
+    recipient: string;
+    extraParams?: Record<string, string> | undefined;
+}): Promise<Result<void, NangoError>> {
+    const requestUrl = provider.otp?.request_otp_url;
+    if (!requestUrl) {
+        return Ok(undefined);
+    }
+
+    try {
+        await assertSafeOAuthUrl(requestUrl);
+        const bodyFormat = provider.otp?.body_format ?? 'json';
+        const payload: Record<string, unknown> = {
+            ...provider.otp?.request_otp_params,
+            ...extraParams,
+            recipient,
+            channel: settings.channel
+        };
+        const { data, contentType } = encodeRequestBody(payload, bodyFormat);
+        await axios.post(requestUrl, data, {
+            headers: {
+                'content-type': contentType,
+                ...provider.otp?.request_otp_headers
+            },
+            ...getOAuthAxiosRequestConfig()
+        });
+        return Ok(undefined);
+    } catch (err) {
+        logger.error('Failed to request OTP code from target provider', { error: stringifyError(err) });
+        return Err(new NangoError('otp_request_failed', { message: stringifyError(err) }));
+    }
+}
+
+function parseTokenResponse(data: unknown, provider: ProviderOtp, channel: OtpChannel, recipient: string): Result<OtpCredentials, NangoError> {
+    const mapping = provider.otp?.token_response;
+    const tokenValue = mapping ? getByPath(data, mapping.token) : getByPath(data, 'access_token') ?? getByPath(data, 'token');
+    if (typeof tokenValue !== 'string' || !tokenValue) {
+        return Err(new NangoError('otp_verify_failed', { message: 'OTP verification response missing token' }));
+    }
+
+    const refreshTokenValue = mapping?.refresh_token
+        ? getByPath(data, mapping.refresh_token)
+        : getByPath(data, 'refresh_token');
+
+    let expiresAt: Date | undefined;
+    const rawExpiry = mapping?.token_expiration
+        ? getByPath(data, mapping.token_expiration)
+        : getByPath(data, 'expires_in') ?? getByPath(data, 'expires_at');
+
+    if (rawExpiry !== undefined && rawExpiry !== null) {
+        if (mapping?.token_expiration_strategy === 'expireIn' || (typeof rawExpiry === 'number' && !mapping?.token_expiration_strategy)) {
+            const seconds = Number(rawExpiry);
+            if (Number.isFinite(seconds) && seconds > 0) {
+                expiresAt = new Date(Date.now() + seconds * 1_000);
+            }
+        } else {
+            const parsed = new Date(String(rawExpiry));
+            if (!Number.isNaN(parsed.getTime())) {
+                expiresAt = parsed;
+            }
+        }
+    }
+
+    return Ok({
+        type: 'OTP',
+        raw: (data && typeof data === 'object' ? (data as Record<string, unknown>) : {}) as Record<string, any>,
+        channel,
+        recipient,
+        token: tokenValue,
+        refresh_token: typeof refreshTokenValue === 'string' && refreshTokenValue ? refreshTokenValue : undefined,
+        expires_at: expiresAt
+    });
+}
+
+/**
+ * Verifies the received OTP code against `provider.otp.verify_otp_url` and exchanges it for `OtpCredentials`.
+ */
+export async function verifyOtpAndExchangeToken({
+    provider,
+    settings,
+    recipient,
+    code,
+    extraParams
+}: {
+    provider: ProviderOtp;
+    settings: OtpIntegrationSettings;
+    recipient: string;
+    code: string;
+    extraParams?: Record<string, string> | undefined;
+}): Promise<Result<OtpCredentials, NangoError>> {
+    const verifyUrl = provider.otp?.verify_otp_url;
+    if (!verifyUrl) {
+        return Err(new NangoError('invalid_otp_config', { message: 'OTP provider missing verify_otp_url' }));
+    }
+
+    try {
+        await assertSafeOAuthUrl(verifyUrl);
+        const bodyFormat = provider.otp?.body_format ?? 'json';
+        const payload: Record<string, unknown> = {
+            ...provider.otp?.verify_otp_params,
+            ...extraParams,
+            recipient,
+            channel: settings.channel,
+            code
+        };
+        const { data, contentType } = encodeRequestBody(payload, bodyFormat);
+        const response = await axios.post(verifyUrl, data, {
+            headers: {
+                'content-type': contentType,
+                ...provider.otp?.verify_otp_headers
+            },
+            ...getOAuthAxiosRequestConfig()
+        });
+        return parseTokenResponse(response.data, provider, settings.channel, recipient);
+    } catch (err) {
+        logger.error('Failed to verify OTP code', { error: stringifyError(err) });
+        return Err(new NangoError('otp_verify_failed', { message: stringifyError(err) }));
+    }
+}
+
+/**
+ * Refreshes OTP credentials using `provider.otp.refresh_url` and `credentials.refresh_token`.
+ */
+export async function refreshOtpCredentials({
+    provider,
+    credentials
+}: {
+    provider: ProviderOtp;
+    credentials: OtpCredentials;
+}): Promise<Result<OtpCredentials, NangoError>> {
+    const refreshUrl = provider.otp?.refresh_url;
+    if (!refreshUrl || !credentials.refresh_token) {
+        return Err(new NangoError('refresh_token_external_error', { message: 'OTP connection cannot be refreshed; re-authentication is required' }));
+    }
+
+    try {
+        await assertSafeOAuthUrl(refreshUrl);
+        const bodyFormat = provider.otp?.body_format ?? 'json';
+        const payload: Record<string, unknown> = {
+            ...provider.otp?.refresh_token_params,
+            refresh_token: credentials.refresh_token
+        };
+        const { data, contentType } = encodeRequestBody(payload, bodyFormat);
+        const response = await axios.post(refreshUrl, data, {
+            headers: {
+                'content-type': contentType,
+                ...provider.otp?.refresh_token_headers
+            },
+            ...getOAuthAxiosRequestConfig()
+        });
+        const parsed = parseTokenResponse(response.data, provider, credentials.channel, credentials.recipient);
+        if (parsed.isErr()) {
+            return parsed;
+        }
+        return Ok({
+            ...parsed.value,
+            refresh_token: parsed.value.refresh_token ?? credentials.refresh_token
+        });
+    } catch (err) {
+        logger.error('Failed to refresh OTP credentials', { error: stringifyError(err) });
+        return Err(new NangoError('refresh_token_external_error', { message: stringifyError(err) }));
+    }
+}
