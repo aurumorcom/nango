@@ -292,9 +292,6 @@ export async function fetchSince(
         const normalizedTarget = recipient.trim().toLowerCase();
         const sinceMs = since.getTime();
 
-        // Process bounded pages from oldest UIDs forward so the cursor never skips unexamined matches
-        const boundedUids = [...uids].sort((a, b) => a - b).slice(0, MAX_CANDIDATE_UIDS);
-
         interface CandidateMeta {
             uid: number;
             messageId: string;
@@ -303,63 +300,71 @@ export async function fetchSince(
             subject?: string | undefined;
             receivedAt: string;
         }
-        const candidates: CandidateMeta[] = [];
 
-        for await (const meta of client.fetch(boundedUids, { envelope: true, internalDate: true, uid: true }, { uid: true })) {
-            if (signal?.aborted) {
-                break;
-            }
-            if (meta.uid > maxUid) {
-                maxUid = meta.uid;
-            }
-
-            const rawDate = meta.internalDate ?? meta.envelope?.date ?? new Date();
-            const receivedDate = rawDate instanceof Date ? rawDate : new Date(rawDate);
-            const receivedMs = receivedDate.getTime();
-            if (!Number.isNaN(receivedMs) && receivedMs < sinceMs) {
-                continue;
-            }
-
-            const toAddresses = (meta.envelope?.to ?? [])
-                .map((entry) => entry.address?.trim().toLowerCase())
-                .filter((addr): addr is string => Boolean(addr));
-            if (toAddresses.length > 0 && !toAddresses.includes(normalizedTarget)) {
-                continue;
-            }
-
-            candidates.push({
-                uid: meta.uid,
-                messageId: meta.envelope?.messageId?.trim() || `${uidValidity}:${meta.uid}`,
-                recipient: formatAddressList(meta.envelope?.to) ?? recipient,
-                sender: formatAddressList(meta.envelope?.from),
-                subject: meta.envelope?.subject,
-                receivedAt: Number.isNaN(receivedMs) ? new Date().toISOString() : receivedDate.toISOString()
-            });
-        }
-
+        // Drain backlog in bounded oldest-first batches on the same IMAP connection so
+        // unrelated mail never delays a newly arrived OTP by full poll intervals.
+        const sortedUids = [...uids].sort((a, b) => a - b);
         const messages: InboundOtpMessage[] = [];
-        if (candidates.length > 0 && !signal?.aborted) {
-            const metaByUid = new Map(candidates.map((c) => [c.uid, c]));
-            const matchingUids = candidates.map((c) => c.uid);
 
-            for await (const msg of client.fetch(matchingUids, { uid: true, source: true }, { uid: true })) {
+        for (let offset = 0; offset < sortedUids.length && !signal?.aborted; offset += MAX_CANDIDATE_UIDS) {
+            const batchUids = sortedUids.slice(offset, offset + MAX_CANDIDATE_UIDS);
+            const candidates: CandidateMeta[] = [];
+
+            for await (const meta of client.fetch(batchUids, { envelope: true, internalDate: true, uid: true }, { uid: true })) {
                 if (signal?.aborted) {
                     break;
                 }
-                const meta = metaByUid.get(msg.uid);
-                if (!meta) {
+                if (meta.uid > maxUid) {
+                    maxUid = meta.uid;
+                }
+
+                const rawDate = meta.internalDate ?? meta.envelope?.date ?? new Date();
+                const receivedDate = rawDate instanceof Date ? rawDate : new Date(rawDate);
+                const receivedMs = receivedDate.getTime();
+                if (!Number.isNaN(receivedMs) && receivedMs < sinceMs) {
                     continue;
                 }
-                messages.push({
-                    provider: 'imap',
-                    channel: 'email',
-                    messageId: meta.messageId,
-                    recipient: meta.recipient,
-                    sender: meta.sender,
-                    subject: meta.subject,
-                    body: extractBodyFromRawSource(msg.source),
-                    receivedAt: meta.receivedAt
+
+                const toAddresses = (meta.envelope?.to ?? [])
+                    .map((entry) => entry.address?.trim().toLowerCase())
+                    .filter((addr): addr is string => Boolean(addr));
+                if (toAddresses.length > 0 && !toAddresses.includes(normalizedTarget)) {
+                    continue;
+                }
+
+                candidates.push({
+                    uid: meta.uid,
+                    messageId: meta.envelope?.messageId?.trim() || `${uidValidity}:${meta.uid}`,
+                    recipient: formatAddressList(meta.envelope?.to) ?? recipient,
+                    sender: formatAddressList(meta.envelope?.from),
+                    subject: meta.envelope?.subject,
+                    receivedAt: Number.isNaN(receivedMs) ? new Date().toISOString() : receivedDate.toISOString()
                 });
+            }
+
+            if (candidates.length > 0 && !signal?.aborted) {
+                const metaByUid = new Map(candidates.map((c) => [c.uid, c]));
+                const matchingUids = candidates.map((c) => c.uid);
+
+                for await (const msg of client.fetch(matchingUids, { uid: true, source: true }, { uid: true })) {
+                    if (signal?.aborted) {
+                        break;
+                    }
+                    const meta = metaByUid.get(msg.uid);
+                    if (!meta) {
+                        continue;
+                    }
+                    messages.push({
+                        provider: 'imap',
+                        channel: 'email',
+                        messageId: meta.messageId,
+                        recipient: meta.recipient,
+                        sender: meta.sender,
+                        subject: meta.subject,
+                        body: extractBodyFromRawSource(msg.source),
+                        receivedAt: meta.receivedAt
+                    });
+                }
             }
         }
 

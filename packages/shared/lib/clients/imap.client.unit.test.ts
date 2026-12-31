@@ -152,18 +152,24 @@ describe('imap.client fetchSince', () => {
         expect(extractBodyFromRawSource(inlineBoundaryEmail)).toBe('note about --bnd inline, code is 556677');
     });
 
-    it('processes oldest 50 UIDs first so cursor never skips unexamined messages', async () => {
+    it('drains backlog in bounded oldest-first batches of 50 on a single connection', async () => {
         const uids = Array.from({ length: 60 }, (_, i) => i + 1);
         const fetchedRanges: number[][] = [];
         const client = createMockImapClient({
             search: vi.fn().mockResolvedValue(uids),
-            fetch: vi.fn(async function* (range: number[] | string) {
+            fetch: vi.fn(async function* (range: number[] | string, query: Record<string, unknown>) {
                 if (Array.isArray(range)) {
                     fetchedRanges.push(range);
+                    if (query['source']) {
+                        for (const uid of range) {
+                            yield { uid, source: Buffer.from('Subject: OTP\r\n\r\nCode 424242') };
+                        }
+                        return;
+                    }
                     for (const uid of range) {
                         yield {
                             uid,
-                            envelope: { to: [{ address: 'bob@example.com' }] },
+                            envelope: { to: [{ address: uid === 60 ? 'alice@example.com' : 'bob@example.com' }] },
                             internalDate: new Date('2026-01-01T10:00:00.000Z')
                         };
                     }
@@ -180,12 +186,18 @@ describe('imap.client fetchSince', () => {
             () => client
         );
 
-        expect(fetchedRanges).toHaveLength(1);
+        // Batch 1 metadata [1..50], batch 2 metadata [51..60], batch 2 source [60]
+        expect(fetchedRanges).toHaveLength(3);
         expect(fetchedRanges[0]?.[0]).toBe(1);
         expect(fetchedRanges[0]?.[fetchedRanges[0].length - 1]).toBe(50);
+        expect(fetchedRanges[1]?.[0]).toBe(51);
+        expect(fetchedRanges[1]?.[fetchedRanges[1].length - 1]).toBe(60);
+        expect(fetchedRanges[2]).toEqual([60]);
         expect(res.isOk()).toBe(true);
         if (res.isOk()) {
-            expect(res.value.nextCursor).toBe('42:50');
+            expect(res.value.nextCursor).toBe('42:60');
+            expect(res.value.messages).toHaveLength(1);
+            expect(res.value.messages[0]?.body).toContain('424242');
         }
     });
 
