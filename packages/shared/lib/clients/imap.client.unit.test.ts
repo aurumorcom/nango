@@ -111,7 +111,7 @@ describe('imap.client fetchSince', () => {
         }
     });
 
-    it('decodes base64 and quoted-printable MIME text parts', () => {
+    it('decodes base64 and quoted-printable MIME text parts via mailparser', async () => {
         const b64Payload = Buffer.from('Your OTP code is 849201', 'utf8').toString('base64');
         const b64Email = Buffer.from(
             [
@@ -125,12 +125,12 @@ describe('imap.client fetchSince', () => {
                 '--bnd--'
             ].join('\r\n')
         );
-        expect(extractBodyFromRawSource(b64Email)).toBe('Your OTP code is 849201');
+        expect(await extractBodyFromRawSource(b64Email)).toBe('Your OTP code is 849201');
 
         const qpEmail = Buffer.from(
             ['Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: quoted-printable', '', 'Code=3D77=\r\n4411'].join('\r\n')
         );
-        expect(extractBodyFromRawSource(qpEmail)).toBe('Code=774411');
+        expect(await extractBodyFromRawSource(qpEmail)).toBe('Code=774411');
 
         // Inline boundary text must not truncate the text part, and non-text attachments are ignored
         const inlineBoundaryEmail = Buffer.from(
@@ -149,7 +149,7 @@ describe('imap.client fetchSince', () => {
                 '--bnd--'
             ].join('\r\n')
         );
-        expect(extractBodyFromRawSource(inlineBoundaryEmail)).toBe('note about --bnd inline, code is 556677');
+        expect(await extractBodyFromRawSource(inlineBoundaryEmail)).toBe('note about --bnd inline, code is 556677');
     });
 
     it('drains backlog in bounded oldest-first batches of 50 on a single connection', async () => {

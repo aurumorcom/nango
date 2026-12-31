@@ -1,8 +1,10 @@
 import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
 
 import { Err, Ok, stringifyError } from '@nangohq/utils';
 
 import { NangoError } from '../utils/error.js';
+import { stripHtmlTags } from '../utils/utils.js';
 
 import type { InboundOtpMessage } from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
@@ -85,133 +87,26 @@ function parseCursor(cursor?: string): { uidValidity: string; lastUid: number } 
     return { uidValidity, lastUid };
 }
 
-function stripHtmlTags(html: string): string {
-    return html
-        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-}
-
-function parseMimeHeaders(headerBlock: string): Record<string, string> {
-    const unfolded = headerBlock.replace(/\r?\n[ \t]+/g, ' ');
-    const headers: Record<string, string> = {};
-    for (const line of unfolded.split(/\r?\n/)) {
-        const colonIdx = line.indexOf(':');
-        if (colonIdx === -1) {
-            continue;
-        }
-        const key = line.slice(0, colonIdx).trim().toLowerCase();
-        const value = line.slice(colonIdx + 1).trim();
-        if (key) {
-            headers[key] = value;
-        }
-    }
-    return headers;
-}
-
-function decodeQuotedPrintable(input: string): Buffer {
-    const normalized = input.replace(/=\r?\n/g, '');
-    const bytes: number[] = [];
-    for (let i = 0; i < normalized.length; i += 1) {
-        if (normalized[i] === '=' && i + 2 < normalized.length && /^[0-9A-Fa-f]{2}$/.test(normalized.slice(i + 1, i + 3))) {
-            bytes.push(Number.parseInt(normalized.slice(i + 1, i + 3), 16));
-            i += 2;
-        } else {
-            bytes.push(normalized.charCodeAt(i) & 0xff);
-        }
-    }
-    return Buffer.from(bytes);
-}
-
-function decodeTransferEncoding(rawBody: string, transferEncoding?: string, contentType?: string): string {
-    const encoding = transferEncoding?.trim().toLowerCase();
-    const charsetMatch = contentType?.match(/charset=["']?([^;"'\s]+)/i);
-    const rawCharset = charsetMatch?.[1]?.trim().toLowerCase();
-    const bufferEncoding: BufferEncoding =
-        rawCharset === 'latin1' || rawCharset === 'iso-8859-1' || rawCharset === 'ascii' ? (rawCharset === 'ascii' ? 'ascii' : 'latin1') : 'utf8';
-
-    if (encoding === 'base64') {
-        const cleaned = rawBody.replace(/\s+/g, '');
-        return Buffer.from(cleaned, 'base64').toString(bufferEncoding);
-    }
-    if (encoding === 'quoted-printable') {
-        return decodeQuotedPrintable(rawBody).toString(bufferEncoding);
-    }
-    return rawBody;
-}
-
-function collectMimeTextParts(rawEntity: string, plainParts: string[], htmlParts: string[], depth = 0): void {
-    if (depth > 8) {
-        return;
-    }
-    const splitMatch = rawEntity.match(/\r?\n\r?\n/);
-    if (!splitMatch || splitMatch.index === undefined) {
-        const trimmed = rawEntity.trim();
-        if (trimmed) {
-            plainParts.push(trimmed);
-        }
-        return;
-    }
-
-    const headers = parseMimeHeaders(rawEntity.slice(0, splitMatch.index));
-    const body = rawEntity.slice(splitMatch.index + splitMatch[0].length);
-    const contentType = headers['content-type'] ?? '';
-    const transferEncoding = headers['content-transfer-encoding'];
-
-    if (/^multipart\//i.test(contentType)) {
-        const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
-        const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
-        if (boundary) {
-            const escapedBoundary = boundary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            // Match boundaries only on MIME delimiter lines; leave closing `--` for the loop check.
-            const delimiter = new RegExp(`(?:^|(?<=\\n))--${escapedBoundary}(?:[ \\t]*(?=\\r?\\n|$)|(?=--[ \\t]*(?:\\r?\\n|$)))`);
-            const sections = body.split(delimiter);
-            // Skip preamble (index 0) and stop at closing delimiter `--`
-            for (let i = 1; i < sections.length; i += 1) {
-                const section = sections[i]!;
-                if (section.startsWith('--')) {
-                    break;
-                }
-                const cleaned = section.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
-                collectMimeTextParts(cleaned, plainParts, htmlParts, depth + 1);
-            }
-            return;
-        }
-    }
-
-    if (contentType && !/^text\/(?:plain|html)/i.test(contentType)) {
-        return;
-    }
-
-    const decoded = decodeTransferEncoding(body, transferEncoding, contentType).trim();
-    if (!decoded) {
-        return;
-    }
-
-    if (/^text\/html/i.test(contentType)) {
-        htmlParts.push(stripHtmlTags(decoded));
-    } else if (/^text\/plain/i.test(contentType) || !contentType) {
-        plainParts.push(/<[a-z][\s\S]*>/i.test(decoded) ? stripHtmlTags(decoded) : decoded);
-    }
-}
-
-export function extractBodyFromRawSource(source?: Buffer): string {
+export async function extractBodyFromRawSource(source?: Buffer): Promise<string> {
     if (!source || source.length === 0) {
         return '';
     }
-    const raw = source.toString('utf8');
-    const plainParts: string[] = [];
-    const htmlParts: string[] = [];
-    collectMimeTextParts(raw, plainParts, htmlParts);
+    const parsed = await simpleParser(source, {
+        skipHtmlToText: true,
+        skipImageLinks: true,
+        skipTextToHtml: true,
+        skipTextLinks: true
+    });
 
-    if (plainParts.length > 0) {
-        return plainParts.join('\n').trim();
+    const plainText = parsed.text?.trim();
+    if (plainText) {
+        return /<[a-z][\s\S]*>/i.test(plainText) ? stripHtmlTags(plainText) : plainText;
     }
-    if (htmlParts.length > 0) {
-        return htmlParts.join('\n').trim();
+
+    if (typeof parsed.html === 'string' && parsed.html.trim().length > 0) {
+        return stripHtmlTags(parsed.html);
     }
+
     return '';
 }
 
@@ -372,7 +267,7 @@ export async function fetchSince(
                         recipient: meta.recipient,
                         sender: meta.sender,
                         subject: meta.subject,
-                        body: extractBodyFromRawSource(msg.source),
+                        body: await extractBodyFromRawSource(msg.source),
                         receivedAt: meta.receivedAt
                     });
                 }

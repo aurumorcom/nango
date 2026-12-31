@@ -34,8 +34,8 @@ vi.mock('@nangohq/shared', async () => {
 
 const ENV_UUID = '11111111-1111-4111-8111-111111111111';
 const ENV_SUFFIX = ENV_UUID.replace(/-/g, '_').toUpperCase();
-const SMS_GATE_SECRET_ENV = `NANGO_OTP_SMS_GATE_SIGNING_KEY_${ENV_SUFFIX}`;
-const POSTAL_SECRET_ENV = `NANGO_OTP_POSTAL_SECRET_${ENV_SUFFIX}`;
+const SMS_GATE_SECRET_ENV = `NANGO_OTP_SMS_GATE_WEBHOOK_SECRET_${ENV_SUFFIX}`;
+const POSTAL_SECRET_ENV = `NANGO_OTP_POSTAL_WEBHOOK_SECRET_${ENV_SUFFIX}`;
 const SIGNING_KEY = 'super-secret-signing-key-1234';
 
 function signSmsGate(rawBody: string, timestamp: string, secret = SIGNING_KEY): string {
@@ -84,7 +84,7 @@ describe('postOtpWebhook', () => {
     afterEach(() => {
         delete process.env[SMS_GATE_SECRET_ENV];
         delete process.env[POSTAL_SECRET_ENV];
-        delete process.env['NANGO_OTP_SMS_GATE_SIGNING_KEY'];
+        delete process.env['NANGO_OTP_SMS_GATE_WEBHOOK_SECRET'];
         delete process.env['NANGO_OTP_POSTAL_WEBHOOK_SECRET'];
     });
 
@@ -113,7 +113,7 @@ describe('postOtpWebhook', () => {
 
     it('returns 401 when env-specific signing secret is missing (even if global fallback is set), signature is invalid, or timestamp is stale', async () => {
         delete process.env[SMS_GATE_SECRET_ENV];
-        process.env['NANGO_OTP_SMS_GATE_SIGNING_KEY'] = SIGNING_KEY;
+        process.env['NANGO_OTP_SMS_GATE_WEBHOOK_SECRET'] = SIGNING_KEY;
         const missing = makeReqRes({});
         await postOtpWebhook(missing.req, missing.res, vi.fn());
         expect(missing.status).toHaveBeenCalledWith(401);

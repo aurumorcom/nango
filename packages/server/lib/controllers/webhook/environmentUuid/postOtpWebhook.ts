@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import * as z from 'zod';
 
 import { getKVStore } from '@nangohq/kvstore';
-import { accountService, getEncryptionManager, otpClient, smsGateClient } from '@nangohq/shared';
+import { accountService, getEncryptionManager, otpClient, smsGateClient, stripHtmlTags } from '@nangohq/shared';
 import { getHeaders, zodErrorToHTTP } from '@nangohq/utils';
 
 import { asyncWrapper } from '../../../utils/asyncWrapper.js';
@@ -20,13 +20,8 @@ const paramValidation = z
 
 const SMS_GATE_TOLERANCE_SECONDS = 300;
 
-function stripHtmlTags(html: string): string {
-    return html
-        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+function formatEnvSuffix(environmentUuid: string): string {
+    return environmentUuid.replace(/-/g, '_').toUpperCase();
 }
 
 function parsePostalPayload(body: unknown): InboundOtpMessage[] {
@@ -76,9 +71,14 @@ function parsePostalPayload(body: unknown): InboundOtpMessage[] {
 }
 
 function getWebhookSecret(provider: 'sms-gate' | 'postal', environmentUuid: string): string | null {
-    const envSpecificKey =
-        provider === 'sms-gate' ? `NANGO_OTP_SMS_GATE_SIGNING_KEY_${environmentUuid.replace(/-/g, '_').toUpperCase()}` : `NANGO_OTP_POSTAL_SECRET_${environmentUuid.replace(/-/g, '_').toUpperCase()}`;
+    const suffix = formatEnvSuffix(environmentUuid);
+    const envSpecificKey = provider === 'sms-gate' ? `NANGO_OTP_SMS_GATE_WEBHOOK_SECRET_${suffix}` : `NANGO_OTP_POSTAL_WEBHOOK_SECRET_${suffix}`;
     return process.env[envSpecificKey]?.trim() || null;
+}
+
+function getSmsGateFallbackRecipient(environmentUuid: string): string {
+    const envSpecificKey = `NANGO_OTP_SMS_GATE_FALLBACK_RECIPIENT_${formatEnvSuffix(environmentUuid)}`;
+    return process.env[envSpecificKey]?.trim() ?? '';
 }
 
 function verifyPostalSignature(secret: string, rawBody: string, headers: Record<string, string | string[] | undefined>): boolean {
@@ -159,7 +159,7 @@ export const postOtpWebhook = asyncWrapper<PostPublicOtpWebhook>(async (req, res
         return;
     }
 
-    const fallbackRecipient = process.env[`NANGO_OTP_SMS_GATE_FALLBACK_RECIPIENT`]?.trim() ?? '';
+    const fallbackRecipient = getSmsGateFallbackRecipient(environmentUuid);
     const messages = provider === 'sms-gate' ? smsGateClient.normalizeSmsGateWebhookEvent(req.body, fallbackRecipient) : parsePostalPayload(req.body);
 
     const kv = await getKVStore('system');

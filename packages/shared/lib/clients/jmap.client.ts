@@ -2,6 +2,7 @@ import { axiosInstance as axios, Err, Ok, stringifyError } from '@nangohq/utils'
 
 import { assertSafeOAuthUrl, getOAuthAxiosRequestConfig } from '../services/proxy/outbound-policy.js';
 import { NangoError } from '../utils/error.js';
+import { stripHtmlTags } from '../utils/utils.js';
 
 import type { InboundOtpMessage } from '@nangohq/types';
 import type { Result } from '@nangohq/utils';
@@ -48,15 +49,6 @@ interface JmapEmail {
     textBody?: JmapBodyPart[];
     htmlBody?: JmapBodyPart[];
     bodyValues?: Record<string, { value?: string }>;
-}
-
-function stripHtmlTags(html: string): string {
-    return html
-        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
 }
 
 function buildAuthHeader(config: Record<string, string>): string | null {

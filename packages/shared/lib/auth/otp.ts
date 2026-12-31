@@ -5,6 +5,7 @@ import { axiosInstance as axios, Err, getLogger, Ok, stringifyError } from '@nan
 import * as imapClient from '../clients/imap.client.js';
 import * as jmapClient from '../clients/jmap.client.js';
 import * as smsGateClient from '../clients/smsGate.client.js';
+import { envs } from '../env.js';
 import { assertSafeOAuthUrl, getOAuthAxiosRequestConfig } from '../services/proxy/outbound-policy.js';
 import { NangoError } from '../utils/error.js';
 
@@ -25,11 +26,9 @@ import type { Result } from '@nangohq/utils';
 
 const logger = getLogger('otp-auth');
 
-const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 180_000;
-const DEFAULT_POLL_INTERVAL_MS = 3_000;
 const MIN_POLL_INTERVAL_MS = 1_000;
-const DEFAULT_CLOCK_SKEW_MS = 10_000;
+const DEFAULT_CLOCK_SKEW_MS = envs.NANGO_OTP_CLOCK_SKEW_MS;
 const DEFAULT_OTP_PATTERN = '\\b(\\d{4,8})\\b';
 const MAX_REGEX_LENGTH = 256;
 const DEDUP_TTL_MS = 5 * 60 * 1_000;
@@ -59,15 +58,6 @@ interface EncryptedOtpPayload {
     c: string;
     iv: string;
     tag: string;
-}
-
-function getEnvNumber(name: string, fallback: number): number {
-    const raw = process.env[name];
-    if (!raw) {
-        return fallback;
-    }
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function validateRegex(pattern: string, label: string): Result<RegExp, NangoError> {
@@ -133,9 +123,9 @@ export function getOtpSettings(config: ProviderConfig, provider: ProviderOtp, ch
         return Err(new NangoError('unsupported_otp_transport', { message: `Provider '${providerId}' does not support transport '${transportMode}'` }));
     }
 
-    const defaultTimeout = getEnvNumber('NANGO_OTP_DEFAULT_TIMEOUT_MS', DEFAULT_TIMEOUT_MS);
-    const defaultPollInterval = getEnvNumber('NANGO_OTP_DEFAULT_POLL_INTERVAL_MS', DEFAULT_POLL_INTERVAL_MS);
-    const defaultClockSkew = getEnvNumber('NANGO_OTP_CLOCK_SKEW_MS', DEFAULT_CLOCK_SKEW_MS);
+    const defaultTimeout = envs.NANGO_OTP_DEFAULT_TIMEOUT_MS;
+    const defaultPollInterval = envs.NANGO_OTP_DEFAULT_POLL_INTERVAL_MS;
+    const defaultClockSkew = envs.NANGO_OTP_CLOCK_SKEW_MS;
 
     const rawTimeout = custom['otpTimeoutMs'] ? Number(custom['otpTimeoutMs']) : otpConfig?.timeout_ms ?? defaultTimeout;
     const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(rawTimeout, MAX_TIMEOUT_MS) : Math.min(defaultTimeout, MAX_TIMEOUT_MS);
