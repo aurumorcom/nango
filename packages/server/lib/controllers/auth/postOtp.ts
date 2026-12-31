@@ -12,6 +12,7 @@ import {
     getEncryptionManager,
     getProvider,
     LogActionEnum,
+    NangoError,
     otpClient,
     syncEndUserToConnection
 } from '@nangohq/shared';
@@ -180,6 +181,13 @@ export const postPublicOtpAuthorization = asyncWrapperWithEnvironment<PostPublic
             return;
         }
         const settings = settingsResult.value;
+        if (settings.transportMode === 'stream') {
+            const unsupportedErr = new NangoError('unsupported_otp_transport', { message: 'OTP stream transport is not implemented' });
+            void logCtx.error('Unsupported OTP transport', { error: unsupportedErr.type });
+            await logCtx.failed();
+            errorManager.errResFromNangoErr(res, unsupportedErr);
+            return;
+        }
 
         const kv = await getKVStore('system');
         challengeStore = new otpClient.OtpChallengeStore(kv, getEncryptionManager());

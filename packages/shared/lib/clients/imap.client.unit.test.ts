@@ -131,6 +131,62 @@ describe('imap.client fetchSince', () => {
             ['Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: quoted-printable', '', 'Code=3D77=\r\n4411'].join('\r\n')
         );
         expect(extractBodyFromRawSource(qpEmail)).toBe('Code=774411');
+
+        // Inline boundary text must not truncate the text part, and non-text attachments are ignored
+        const inlineBoundaryEmail = Buffer.from(
+            [
+                'Content-Type: multipart/mixed; boundary="bnd"',
+                '',
+                '--bnd',
+                'Content-Type: text/plain; charset=utf-8',
+                '',
+                'note about --bnd inline, code is 556677',
+                '--bnd',
+                'Content-Type: application/pdf',
+                'Content-Transfer-Encoding: base64',
+                '',
+                Buffer.from('PDFDATA', 'utf8').toString('base64'),
+                '--bnd--'
+            ].join('\r\n')
+        );
+        expect(extractBodyFromRawSource(inlineBoundaryEmail)).toBe('note about --bnd inline, code is 556677');
+    });
+
+    it('processes oldest 50 UIDs first so cursor never skips unexamined messages', async () => {
+        const uids = Array.from({ length: 60 }, (_, i) => i + 1);
+        const fetchedRanges: number[][] = [];
+        const client = createMockImapClient({
+            search: vi.fn().mockResolvedValue(uids),
+            fetch: vi.fn(async function* (range: number[] | string) {
+                if (Array.isArray(range)) {
+                    fetchedRanges.push(range);
+                    for (const uid of range) {
+                        yield {
+                            uid,
+                            envelope: { to: [{ address: 'bob@example.com' }] },
+                            internalDate: new Date('2026-01-01T10:00:00.000Z')
+                        };
+                    }
+                }
+            })
+        });
+
+        const res = await fetchSince(
+            {
+                recipient: 'alice@example.com',
+                since: new Date('2026-01-01T09:59:00.000Z'),
+                config: baseConfig
+            },
+            () => client
+        );
+
+        expect(fetchedRanges).toHaveLength(1);
+        expect(fetchedRanges[0]?.[0]).toBe(1);
+        expect(fetchedRanges[0]?.[fetchedRanges[0].length - 1]).toBe(50);
+        expect(res.isOk()).toBe(true);
+        if (res.isOk()) {
+            expect(res.value.nextCursor).toBe('42:50');
+        }
     });
 
     it('uses incremental UID search when cursor uidValidity matches and resets when it changes', async () => {

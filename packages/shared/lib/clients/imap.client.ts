@@ -159,7 +159,10 @@ function collectMimeTextParts(rawEntity: string, plainParts: string[], htmlParts
         const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
         const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
         if (boundary) {
-            const sections = body.split(`--${boundary}`);
+            const escapedBoundary = boundary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            // Match boundaries only on MIME delimiter lines; leave closing `--` for the loop check.
+            const delimiter = new RegExp(`(?:^|(?<=\\n))--${escapedBoundary}(?:[ \\t]*(?=\\r?\\n|$)|(?=--[ \\t]*(?:\\r?\\n|$)))`);
+            const sections = body.split(delimiter);
             // Skip preamble (index 0) and stop at closing delimiter `--`
             for (let i = 1; i < sections.length; i += 1) {
                 const section = sections[i]!;
@@ -171,6 +174,10 @@ function collectMimeTextParts(rawEntity: string, plainParts: string[], htmlParts
             }
             return;
         }
+    }
+
+    if (contentType && !/^text\/(?:plain|html)/i.test(contentType)) {
+        return;
     }
 
     const decoded = decodeTransferEncoding(body, transferEncoding, contentType).trim();
@@ -285,8 +292,8 @@ export async function fetchSince(
         const normalizedTarget = recipient.trim().toLowerCase();
         const sinceMs = since.getTime();
 
-        // Bound candidate batch to the newest UIDs and fetch metadata before downloading full bodies
-        const boundedUids = [...uids].sort((a, b) => a - b).slice(-MAX_CANDIDATE_UIDS);
+        // Process bounded pages from oldest UIDs forward so the cursor never skips unexamined matches
+        const boundedUids = [...uids].sort((a, b) => a - b).slice(0, MAX_CANDIDATE_UIDS);
 
         interface CandidateMeta {
             uid: number;

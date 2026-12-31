@@ -245,6 +245,27 @@ describe('postPublicOtpAuthorization', () => {
         expect(send).toHaveBeenCalledWith({ error: { code: 'invalid_auth_mode' } });
     });
 
+    it('rejects unsupported stream transport before creating challenge or requesting OTP', async () => {
+        mockGetOtpSettings.mockReturnValueOnce(
+            Ok({
+                channel: 'email',
+                providerId: 'imap',
+                transportMode: 'stream',
+                timeoutMs: 60_000,
+                pollIntervalMs: 3_000,
+                clockSkewMs: 10_000,
+                otpPattern: '\\b(\\d{4,8})\\b',
+                clientConfig: {}
+            })
+        );
+        const { req, res } = makeReqRes({ recipient: 'alice@example.com' });
+        await postPublicOtpAuthorization(req, res, vi.fn());
+        expect(mockErrResFromNangoErr).toHaveBeenCalledWith(res, expect.objectContaining({ type: 'unsupported_otp_transport' }));
+        expect(mockCreateChallenge).not.toHaveBeenCalled();
+        expect(mockRequestOtpCode).not.toHaveBeenCalled();
+        expect(mockCleanupChallenge).not.toHaveBeenCalled();
+    });
+
     it('returns conflict error via errorManager and skips cleanup when no challenge created', async () => {
         const conflictErr = { type: 'otp_challenge_conflict', status: 409, message: 'conflict' };
         mockCreateChallenge.mockResolvedValue(Err(conflictErr));
