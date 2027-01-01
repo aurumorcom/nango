@@ -456,9 +456,9 @@ const ENVS_SHAPE = z.object({
     // Outbound URL policy overlay for MCP OAuth flows. Applied on top of the OAuth policy, always https only.
     NANGO_OUTBOUND_URL_POLICY_MCP: outboundUrlPolicySchema('NANGO_OUTBOUND_URL_POLICY_MCP'),
 
-    // OTP authentication defaults
-    NANGO_OTP_DEFAULT_TIMEOUT_MS: z.coerce.number().int().positive().max(180_000).optional().default(120_000),
-    NANGO_OTP_DEFAULT_POLL_INTERVAL_MS: z.coerce.number().int().min(1_000).optional().default(3_000),
+    // OTP authentication defaults (upper/lower bounds are clamped in getOtpSettings to preserve legacy behavior)
+    NANGO_OTP_DEFAULT_TIMEOUT_MS: z.coerce.number().int().positive().optional().default(120_000),
+    NANGO_OTP_DEFAULT_POLL_INTERVAL_MS: z.coerce.number().int().positive().optional().default(3_000),
     NANGO_OTP_CLOCK_SKEW_MS: z.coerce.number().int().min(0).optional().default(10_000),
 
     // Connect

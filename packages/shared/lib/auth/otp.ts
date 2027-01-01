@@ -590,9 +590,15 @@ export async function runOtpPollingLoop({
     let cursor: string | undefined;
     let consecutiveFailures = 0;
 
-    const ingestBatchMessages = async (batchMessages: InboundOtpMessage[]): Promise<string | null> => {
+    // Ingestion is decoupled from consumption so callbacks never consume an OTP
+    // after the polling timeout has won Promise.race.
+    const ingestBatchMessages = async (batchMessages: InboundOtpMessage[], attemptSignal?: AbortSignal): Promise<boolean> => {
+        if (batchMessages.length === 0) {
+            return false;
+        }
+        let resolved = false;
         for (const message of batchMessages) {
-            if (Date.now() >= deadlineMs || signal?.aborted) {
+            if (Date.now() >= deadlineMs || signal?.aborted || attemptSignal?.aborted) {
                 break;
             }
             const outcome = await ingestInboundOtpMessage({
@@ -603,13 +609,11 @@ export async function runOtpPollingLoop({
                 transport: 'poll'
             });
             if (outcome === 'stored' || outcome === 'already_resolved') {
-                const code = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
-                if (code) {
-                    return code;
-                }
+                resolved = true;
+                break;
             }
         }
-        return store.consumeOtp(challenge.environmentId, challenge.challengeId);
+        return resolved;
     };
 
     while (Date.now() < deadlineMs && !signal?.aborted) {
@@ -629,26 +633,29 @@ export async function runOtpPollingLoop({
 
         let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
         let fetchResult: Awaited<ReturnType<FetchMessagesFn>> | null = null;
-        let resolvedCode: string | null = null;
+        let attemptClosed = false;
+        let resolvedInBatch = false;
 
         const onBatch = async (batch: { messages: InboundOtpMessage[]; nextCursor?: string | undefined }): Promise<boolean> => {
-            if (batch.nextCursor) {
+            if (attemptClosed || Date.now() >= deadlineMs || attemptController.signal.aborted) {
+                return true;
+            }
+            const resolved = await ingestBatchMessages(batch.messages, attemptController.signal);
+            // Advance the cursor only after the batch finishes ingesting cleanly.
+            if (!attemptClosed && !attemptController.signal.aborted && batch.nextCursor) {
                 cursor = batch.nextCursor;
             }
-            if (Date.now() >= deadlineMs || attemptController.signal.aborted) {
+            if (resolved) {
+                resolvedInBatch = true;
                 return true;
             }
-            const code = await ingestBatchMessages(batch.messages);
-            if (code) {
-                resolvedCode = code;
-                return true;
-            }
-            return Date.now() >= deadlineMs || attemptController.signal.aborted;
+            return attemptClosed || Date.now() >= deadlineMs || attemptController.signal.aborted;
         };
 
         try {
             const timeoutPromise = new Promise<null>((resolve) => {
                 deadlineTimer = setTimeout(() => {
+                    attemptClosed = true;
                     attemptController.abort();
                     resolve(null);
                 }, remainingBeforeFetchMs);
@@ -667,16 +674,20 @@ export async function runOtpPollingLoop({
                 timeoutPromise
             ]);
         } finally {
+            attemptClosed = true;
             if (deadlineTimer) {
                 clearTimeout(deadlineTimer);
             }
             signal?.removeEventListener('abort', onCallerAbort);
         }
 
-        // Return immediately if an earlier completed batch already resolved the OTP,
-        // even if a subsequent batch failed or hit the deadline.
-        if (resolvedCode) {
-            return Ok(resolvedCode);
+        // Consume in the polling loop (single owner) if an earlier completed batch resolved
+        // the challenge, even if a subsequent batch failed or hit the deadline.
+        if (resolvedInBatch) {
+            const batchCode = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
+            if (batchCode) {
+                return Ok(batchCode);
+            }
         }
 
         if (signal?.aborted || fetchResult === null || Date.now() >= deadlineMs) {
@@ -705,14 +716,10 @@ export async function runOtpPollingLoop({
         }
 
         consecutiveFailures = 0;
-        cursor = fetchResult.value.nextCursor ?? cursor;
-
         if (fetchResult.value.messages.length > 0) {
-            const batchCode = await ingestBatchMessages(fetchResult.value.messages);
-            if (batchCode) {
-                return Ok(batchCode);
-            }
+            await ingestBatchMessages(fetchResult.value.messages);
         }
+        cursor = fetchResult.value.nextCursor ?? cursor;
 
         const afterTickCode = await store.consumeOtp(challenge.environmentId, challenge.challengeId);
         if (afterTickCode) {

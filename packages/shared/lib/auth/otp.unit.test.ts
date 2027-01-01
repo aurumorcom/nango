@@ -593,6 +593,104 @@ describe('otp auth helpers', () => {
             }
             expect(fetchMessages).toHaveBeenCalledTimes(1);
         });
+
+        it('skips consumeOtp lookups for empty batches and preserves cursor when batch ingestion throws', async () => {
+            const kv = new InMemoryKVStore();
+            const store = new OtpChallengeStore(kv);
+            const ch = await store.createChallenge({
+                environmentId: 8,
+                providerConfigKey: 'test-otp',
+                connectionId: 'c1',
+                channel: 'email',
+                providerId: 'imap',
+                transportMode: 'poll',
+                recipient: 'alice@example.com',
+                timeoutMs: 5_000
+            });
+            if (ch.isErr()) throw ch.error;
+
+            const consumeSpy = vi.spyOn(store, 'consumeOtp');
+            const getPendingSpy = vi.spyOn(store, 'getPendingChallenge').mockRejectedValueOnce(new Error('transient kv error'));
+            const seenCursors: Array<string | undefined> = [];
+
+            let attempt = 0;
+            const fetchMessages = vi.fn().mockImplementation(
+                async ({
+                    cursor,
+                    onBatch
+                }: {
+                    cursor?: string | undefined;
+                    onBatch?: (batch: { messages: InboundOtpMessage[]; nextCursor?: string | undefined }) => Promise<boolean> | boolean;
+                }) => {
+                    seenCursors.push(cursor);
+                    attempt += 1;
+
+                    // Empty batch must not trigger consumeOtp inside onBatch
+                    await onBatch?.({ nextCursor: '42:10', messages: [] });
+                    if (attempt === 1) {
+                        // First non-empty batch throws during ingestion; cursor must NOT advance to 42:50
+                        try {
+                            await onBatch?.({
+                                nextCursor: '42:50',
+                                messages: [
+                                    {
+                                        provider: 'imap',
+                                        channel: 'email',
+                                        messageId: 'retry-me',
+                                        recipient: 'alice@example.com',
+                                        body: 'Code 334455',
+                                        receivedAt: new Date().toISOString()
+                                    }
+                                ]
+                            });
+                        } catch {
+                            return Err(new NangoError('otp_client_error'));
+                        }
+                    }
+
+                    await onBatch?.({
+                        nextCursor: '42:50',
+                        messages: [
+                            {
+                                provider: 'imap',
+                                channel: 'email',
+                                messageId: 'retry-me',
+                                recipient: 'alice@example.com',
+                                body: 'Code 334455',
+                                receivedAt: new Date().toISOString()
+                            }
+                        ]
+                    });
+                    return Ok({ messages: [], nextCursor: '42:50' });
+                }
+            );
+
+            const res = await runOtpPollingLoop({
+                store,
+                challenge: ch.value,
+                settings: {
+                    channel: 'email',
+                    providerId: 'imap',
+                    transportMode: 'poll',
+                    timeoutMs: 5_000,
+                    pollIntervalMs: 10,
+                    clockSkewMs: 10_000,
+                    otpPattern: '\\b(\\d{4,8})\\b',
+                    clientConfig: {}
+                },
+                fetchMessages
+            });
+
+            expect(getPendingSpy).toHaveBeenCalledTimes(1);
+            // Retry kept cursor from the last completed empty batch ('42:10'), not the failed batch ('42:50')
+            expect(seenCursors).toEqual([undefined, '42:10']);
+            expect(res.isOk()).toBe(true);
+            if (res.isOk()) {
+                expect(res.value).toBe('334455');
+            }
+            // consumeOtp only ran at poll-loop boundaries, never inside the empty onBatch callback
+            expect(consumeSpy).toHaveBeenCalledTimes(3);
+        });
     });
 
     describe('verifyOtpAndExchangeToken & refreshOtpCredentials', () => {
