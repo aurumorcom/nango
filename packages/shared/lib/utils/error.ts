@@ -281,6 +281,56 @@ export class NangoError extends NangoInternalError {
                 this.message = `Failed to retrieve AWS credentials from the configured STS endpoint.`;
                 break;
 
+            case 'invalid_otp_config':
+                this.status = 400;
+                this.message = `OTP integration configuration is invalid.`;
+                break;
+
+            case 'missing_otp_provider':
+                this.status = 400;
+                this.message = `OTP integration is missing the OTP provider configuration.`;
+                break;
+
+            case 'unsupported_otp_transport':
+                this.status = 400;
+                this.message = `The selected OTP provider does not support the requested transport mode.`;
+                break;
+
+            case 'invalid_otp_recipient':
+                this.status = 400;
+                this.message = `The OTP recipient address or phone number is invalid.`;
+                break;
+
+            case 'otp_challenge_conflict':
+                this.status = 409;
+                this.message = `An OTP challenge is already pending for this recipient.`;
+                break;
+
+            case 'otp_timeout':
+                this.status = 504;
+                this.message = `Timed out waiting for the OTP code.`;
+                break;
+
+            case 'otp_extraction_failed':
+                this.status = 400;
+                this.message = `Failed to extract an OTP code from the received message.`;
+                break;
+
+            case 'otp_request_failed':
+                this.status = 502;
+                this.message = `Failed to request an OTP code from the target provider.`;
+                break;
+
+            case 'otp_verify_failed':
+                this.status = 502;
+                this.message = `Failed to verify the OTP code and exchange credentials.`;
+                break;
+
+            case 'otp_client_error':
+                this.status = 502;
+                this.message = `Failed to fetch OTP messages from the configured inbound provider.`;
+                break;
+
             case 'missing_provider_config':
                 this.status = 400;
                 this.message = `Missing param 'provider_config_key'.`;

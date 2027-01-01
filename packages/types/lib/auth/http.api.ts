@@ -1,5 +1,6 @@
 import type { ApiEndpoint, ApiError } from '../api.js';
 import type { AuditPolicy } from '../audit-trail/event.js';
+import type { OtpChannel } from './api.js';
 
 export type ConnectionQueryString = {
     connection_id?: string | undefined;
@@ -197,6 +198,37 @@ export type PostPublicAwsSigV4Authorization = ApiEndpoint<{
     };
     Path: '/auth/aws-sigv4/:providerConfigKey';
     Error: AwsSigV4AuthErrors;
+    Success: ConnectionResponseSuccess;
+}>;
+
+export type OtpAuthErrors =
+    | AuthErrors
+    | ApiError<'invalid_otp_config'>
+    | ApiError<'missing_otp_provider'>
+    | ApiError<'unsupported_otp_transport'>
+    | ApiError<'invalid_otp_recipient'>
+    | ApiError<'otp_challenge_conflict'>
+    | ApiError<'otp_timeout'>
+    | ApiError<'otp_extraction_failed'>
+    | ApiError<'otp_request_failed'>
+    | ApiError<'otp_verify_failed'>
+    | ApiError<'otp_client_error'>;
+
+export type PostPublicOtpAuthorization = ApiEndpoint<{
+    Audit: AuditPolicy<'connection', 'created', 'environment'>;
+    Method: 'POST';
+    Body: {
+        recipient: string;
+        channel?: OtpChannel | undefined;
+        params?: Record<string, string> | undefined;
+        metadata?: Record<string, unknown> | undefined;
+    };
+    Querystring: ConnectionQueryString;
+    Params: {
+        providerConfigKey: string;
+    };
+    Path: '/auth/otp/:providerConfigKey';
+    Error: OtpAuthErrors;
     Success: ConnectionResponseSuccess;
 }>;
 

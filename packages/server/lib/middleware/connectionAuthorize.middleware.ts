@@ -10,7 +10,7 @@ const logger = getLogger('connectionAuthorize');
 type VerificationMethod = AnalyticsEventProperties<'connections:connection_authorize'>['verification_method'];
 
 // Only the auth modes the onboarding pipeline adds providers for are tracked.
-const UNTRACKED_AUTH_MODES = new Set<string>(['TBA', 'BILL', 'AWS_SIGV4', 'NONE', 'CUSTOM', 'INSTALL_PLUGIN', 'MCP_OAUTH2_GENERIC', 'APP']);
+const UNTRACKED_AUTH_MODES = new Set<string>(['TBA', 'BILL', 'AWS_SIGV4', 'OTP', 'NONE', 'CUSTOM', 'INSTALL_PLUGIN', 'MCP_OAUTH2_GENERIC', 'APP']);
 
 export function isTrackedAuthMode(authMode: string): boolean {
     return !UNTRACKED_AUTH_MODES.has(authMode);

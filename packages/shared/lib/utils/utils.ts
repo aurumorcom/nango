@@ -876,3 +876,12 @@ export function resolveLocalFilePath({
     }
     return path.resolve(basePath, fileName);
 }
+
+export function stripHtmlTags(html: string): string {
+    return html
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}

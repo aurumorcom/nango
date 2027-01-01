@@ -32,6 +32,7 @@ import type {
     PostPublicBillAuthorization,
     PostPublicJwtAuthorization,
     PostPublicOauthOutboundAuthorization,
+    PostPublicOtpAuthorization,
     PostPublicSignatureAuthorization,
     PostPublicTbaAuthorization,
     PostPublicTwoStepAuthorization,
@@ -179,7 +180,7 @@ import type {
 } from './sync/api.js';
 import type { DeleteTeamUser, GetTeam, PatchTeamUser, PutTeam } from './team/api.js';
 import type { GetUser, PatchUser, PutUserPassword } from './user/api.js';
-import type { PostPublicWebhook } from './webhooks/http.api.js';
+import type { PostPublicOtpWebhook, PostPublicWebhook } from './webhooks/http.api.js';
 
 export type PublicApiEndpoints =
     | SetMetadata
@@ -223,6 +224,7 @@ export type PublicApiEndpoints =
     | PostPublicSignatureAuthorization
     | PostPublicTwoStepAuthorization
     | PostPublicWebhook
+    | PostPublicOtpWebhook
     | GetPublicClientMetadata
     | GetPublicRecords
     | PatchPublicPruneRecords
@@ -236,6 +238,7 @@ export type PublicApiEndpoints =
     | GetAsyncActionResult
     | PostPublicOauthOutboundAuthorization
     | PostPublicAwsSigV4Authorization
+    | PostPublicOtpAuthorization
     | PostPublicConnection
     | PatchPublicConnection
     | PostPublicSyncStart

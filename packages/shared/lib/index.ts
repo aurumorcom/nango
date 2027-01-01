@@ -26,6 +26,7 @@ export * as githubAppClient from './auth/githubApp.js';
 export * as jwtClient from './auth/jwt.js';
 export * as signatureClient from './auth/signature.js';
 export * as awsSigV4Client from './auth/aws-sigv4.js';
+export * as otpClient from './auth/otp.js';
 export * from './services/connections/credentials/refresh.js';
 export * from './services/sandbox-api-key.js';
 export * from './services/agentSessionResults.js';
@@ -92,6 +93,9 @@ export type { ResolvedLegacyAction } from './services/catalog/resolveLegacyActio
 export * as oauth2Client from './clients/oauth2.client.js';
 export * as mcpClient from './clients/mcp.client.js';
 export * as genericMcpClient from './clients/mcpGeneric.client.js';
+export * as imapClient from './clients/imap.client.js';
+export * as jmapClient from './clients/jmap.client.js';
+export * as smsGateClient from './clients/smsGate.client.js';
 
 export * from './models/index.js';
 

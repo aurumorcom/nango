@@ -14,6 +14,7 @@ import type {
     AuthSuccess,
     AwsSigV4Credentials,
     BasicApiCredentials,
+    OtpCredentials,
     BillCredentials,
     ConnectionConfig,
     ErrorHandler,
@@ -309,6 +310,7 @@ export default class Nango {
             | TwoStepCredentials
             | SignatureCredentials
             | AwsSigV4Credentials
+            | OtpCredentials
     ): ConnectionConfig {
         const params: Record<string, string> = {};
 
@@ -331,6 +333,23 @@ export default class Nango {
                 awsCredentials['region'] = credentials['region'];
             }
             return { params: awsCredentials } as unknown as ConnectionConfig;
+        }
+
+        if ('type' in credentials && credentials.type === 'OTP') {
+            const otpCredentials: Record<string, unknown> = {
+                type: credentials.type,
+                recipient: credentials.recipient
+            };
+            if (credentials.channel) {
+                otpCredentials['channel'] = credentials.channel;
+            }
+            if (credentials.params) {
+                otpCredentials['params'] = credentials.params;
+            }
+            if (credentials.metadata) {
+                otpCredentials['metadata'] = credentials.metadata;
+            }
+            return { params: otpCredentials } as unknown as ConnectionConfig;
         }
 
         if ('username' in credentials) {
@@ -428,6 +447,7 @@ export default class Nango {
             | TwoStepCredentials
             | SignatureCredentials
             | AwsSigV4Credentials
+            | OtpCredentials
             | undefined;
         assertionOption?: Record<string, string>;
     }): Promise<AuthSuccess> {
@@ -499,6 +519,19 @@ export default class Nango {
                     role_arn: credentials['role_arn'],
                     region: credentials['region']
                 }
+            });
+        }
+
+        if ('type' in credentials && credentials['type'] === 'OTP' && 'recipient' in credentials) {
+            const otpInput = credentials as unknown as OtpCredentials;
+            return await this.triggerAuth({
+                authUrl: this.hostBaseUrl + `/auth/otp/${providerConfigKey}${this.toQueryString(connectionId, connectionConfig as ConnectionConfig)}`,
+                credentials: {
+                    recipient: otpInput.recipient,
+                    ...(otpInput.channel ? { channel: otpInput.channel } : {}),
+                    ...(otpInput.params ? { params: otpInput.params } : {}),
+                    ...(otpInput.metadata ? { metadata: otpInput.metadata } : {})
+                } as unknown as OtpCredentials
             });
         }
 
