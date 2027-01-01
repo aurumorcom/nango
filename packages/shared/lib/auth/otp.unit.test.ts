@@ -681,15 +681,17 @@ describe('otp auth helpers', () => {
                 fetchMessages
             });
 
-            expect(getPendingSpy).toHaveBeenCalledTimes(1);
+            // Both the rejected first lookup and the successful retry count toward getPendingChallenge
+            expect(getPendingSpy).toHaveBeenCalledTimes(2);
             // Retry kept cursor from the last completed empty batch ('42:10'), not the failed batch ('42:50')
             expect(seenCursors).toEqual([undefined, '42:10']);
             expect(res.isOk()).toBe(true);
             if (res.isOk()) {
                 expect(res.value).toBe('334455');
             }
-            // consumeOtp only ran at poll-loop boundaries, never inside the empty onBatch callback
-            expect(consumeSpy).toHaveBeenCalledTimes(3);
+            // consumeOtp runs only at poll-loop boundaries (never inside onBatch):
+            // 1) start of attempt 1, 2) lateCode check after fetch error, 3) start of attempt 2, 4) after retry resolves
+            expect(consumeSpy).toHaveBeenCalledTimes(4);
         });
     });
 
