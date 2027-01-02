@@ -8,7 +8,7 @@ import * as smsGateClient from '../clients/smsGate.client.js';
 import { envs } from '../env.js';
 import { assertSafeOAuthUrl, getOAuthAxiosRequestConfig } from '../services/proxy/outbound-policy.js';
 import { NangoError } from '../utils/error.js';
-import { applyResponseCookies, extractResponseHeaderValues, getScopedCookieHeader, restoreCookieJar } from '../utils/http.js';
+import { applyResponseCookies, extractResponseHeaderValues, getActiveCookies, getScopedCookieHeader, restoreCookieJar } from '../utils/http.js';
 
 import type { Config as ProviderConfig } from '../models/Provider.js';
 import type { EncryptionManager } from '../utils/encryption.manager.js';
@@ -830,16 +830,16 @@ export async function requestOtpCode({
             channel: settings.channel
         };
         const { data, contentType } = encodeRequestBody(payload, bodyFormat);
+        const wantsCookies = capturesCookies(provider);
         const response = await axios.post(requestUrl, data, {
             headers: {
                 'content-type': contentType,
                 ...provider.otp?.request_otp_headers
             },
             ...getOAuthAxiosRequestConfig(),
-            maxRedirects: 0
+            ...(wantsCookies ? { maxRedirects: 0 } : {})
         });
 
-        const wantsCookies = provider.otp?.token_response_headers?.some((h) => h.toLowerCase() === 'set-cookie') ?? false;
         if (wantsCookies && response.headers) {
             const jar = restoreCookieJar();
             applyResponseCookies(jar, response.headers, requestUrl);
@@ -851,6 +851,10 @@ export async function requestOtpCode({
         logger.error('Failed to request OTP code from target provider', { errorType: err instanceof Error ? err.name : 'unknown' });
         return Err(new NangoError('otp_request_failed'));
     }
+}
+
+function capturesCookies(provider: ProviderOtp): boolean {
+    return provider.otp?.token_response_headers?.some((header) => header.toLowerCase() === 'set-cookie') ?? false;
 }
 
 function hasHeaderCaseInsensitive(headers: Record<string, string> | undefined, targetName: string): boolean {
@@ -898,11 +902,12 @@ function parseOtpVerifyResponse({
           : undefined;
     const refreshToken = typeof rawRefreshToken === 'string' && rawRefreshToken ? rawRefreshToken : undefined;
 
-    const wantsCookies = responseHeadersConfig?.some((header) => header.toLowerCase() === 'set-cookie') ?? false;
+    const wantsCookies = capturesCookies(provider);
     const jar = restoreCookieJar(wantsCookies ? cookieJar : undefined);
-    const cookieUrl = provider.proxy?.base_url || responseUrl;
-    const issuedCookies = wantsCookies && applyResponseCookies(jar, headers, responseUrl, cookieUrl);
-    const mergedCookies = wantsCookies ? jar.getCookieStringSync(cookieUrl) : undefined;
+    const issuedCookies = wantsCookies && applyResponseCookies(jar, headers, responseUrl);
+    const activeCookies = wantsCookies ? getActiveCookies(jar) : [];
+    // The flattened representation is for compatibility only. Proxy requests select cookies from the jar using the actual URL.
+    const mergedCookies = wantsCookies ? jar.getCookieStringSync(responseUrl) : undefined;
     const capturedHeaders: Record<string, string> = {};
 
     if (responseHeadersConfig?.length && headers) {
@@ -920,7 +925,7 @@ function parseOtpVerifyResponse({
     }
 
     const hasCapturedHeaders = Object.keys(capturedHeaders).length > 0;
-    if (!token && !(issuedCookies && mergedCookies) && !hasCapturedHeaders) {
+    if (!token && !issuedCookies && !hasCapturedHeaders) {
         return Err(new NangoError('otp_verify_failed', { message: 'OTP verification response did not contain any configured credentials' }));
     }
 
@@ -946,8 +951,8 @@ function parseOtpVerifyResponse({
         }
     }
 
-    if (wantsCookies && mergedCookies) {
-        const expiry = Math.min(...jar.getCookiesSync(cookieUrl).map((cookie) => cookie.expiryTime() ?? Infinity));
+    if (activeCookies.length > 0) {
+        const expiry = Math.min(...activeCookies.map((cookie) => cookie.expiryTime() ?? Infinity));
         if (Number.isFinite(expiry) && (!expiresAt || expiry < expiresAt.getTime())) {
             expiresAt = new Date(expiry);
         }
@@ -967,7 +972,8 @@ function parseOtpVerifyResponse({
         recipient,
         ...(token ? { token } : {}),
         ...(refreshToken ? { refresh_token: refreshToken } : {}),
-        ...(mergedCookies ? { _cookies: mergedCookies, cookie_jar: JSON.stringify(jar.serializeSync()) } : {}),
+        ...(mergedCookies ? { _cookies: mergedCookies } : {}),
+        ...(activeCookies.length > 0 ? { cookie_jar: JSON.stringify(jar.serializeSync()) } : {}),
         ...(hasCapturedHeaders ? { headers: capturedHeaders } : {}),
         expires_at: expiresAt
     };
@@ -1019,7 +1025,7 @@ export async function verifyOtpAndExchangeToken({
         const response = await axios.post(verifyUrl, data, {
             headers,
             ...getOAuthAxiosRequestConfig(),
-            maxRedirects: 0
+            ...(capturesCookies(provider) || cookieJar ? { maxRedirects: 0 } : {})
         });
         return parseOtpVerifyResponse({
             data: response.data,
@@ -1177,7 +1183,7 @@ export async function refreshOtpCredentials({
                     ...(refreshCookies && !hasHeaderCaseInsensitive(provider.otp?.refresh_token_headers, 'cookie') ? { cookie: refreshCookies } : {})
                 },
                 ...getOAuthAxiosRequestConfig(),
-                maxRedirects: 0
+                ...(capturesCookies(provider) || credentials.cookie_jar ? { maxRedirects: 0 } : {})
             });
             const parsed = parseOtpVerifyResponse({
                 data: response.data,

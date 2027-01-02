@@ -460,6 +460,15 @@ describe('loggedFetch', () => {
 });
 
 describe('cookie & header utilities', () => {
+    it('preserves independent headers when a same-named cookie is deleted', () => {
+        const headers = {
+            'X-Session': 'header-credential',
+            'Set-Cookie': ['x-session=old', 'x-session=; Max-Age=0', 'route=one']
+        };
+        const expected = { 'x-session': 'header-credential', route: 'one', _cookies: 'route=one' };
+        expect(extractResponseHeaderValues(headers, ['x-session', 'set-cookie'])).toEqual(expected);
+        expect(extractResponseHeaderValues(headers, ['set-cookie', 'x-session'])).toEqual(expected);
+    });
     it('enforces cookie scope and removes deleted cookies when restoring a session', () => {
         const jar = restoreCookieJar();
         const url = 'https://example.com/auth/login';

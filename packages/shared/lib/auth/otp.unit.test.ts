@@ -698,6 +698,35 @@ describe('otp auth helpers', () => {
     });
 
     describe('verifyOtpAndExchangeToken & refreshOtpCredentials', () => {
+        it('stores session cookies scoped to an API path even when verification and proxy base paths differ', async () => {
+            vi.spyOn(outboundPolicy, 'assertSafeOAuthUrl').mockImplementation(async (rawUrl) => new URL(rawUrl));
+            vi.spyOn(outboundPolicy, 'getOAuthAxiosRequestConfig').mockReturnValue({});
+            vi.spyOn(axios, 'post').mockResolvedValue({ data: {}, headers: { 'set-cookie': 'session=active; Path=/api; Secure; Max-Age=600' } });
+            const provider: ProviderOtp = {
+                ...baseProvider,
+                proxy: { base_url: 'https://example.com' },
+                otp: { verify_otp_url: 'https://example.com/auth/verify', token_response_headers: ['set-cookie'] }
+            };
+            const result = await verifyOtpAndExchangeToken({
+                provider,
+                settings: {
+                    channel: 'email',
+                    providerId: 'imap',
+                    transportMode: 'poll',
+                    timeoutMs: 5_000,
+                    pollIntervalMs: 1_000,
+                    clockSkewMs: 10_000,
+                    otpPattern: '\\b(\\d{6})\\b',
+                    clientConfig: {}
+                },
+                recipient: 'alice@example.com',
+                code: '123456'
+            });
+            const credentials = result.unwrap();
+            expect(credentials.cookie_jar).toBeDefined();
+            expect(credentials._cookies).toBeUndefined();
+            expect(credentials.expires_at?.getTime()).toBeGreaterThan(Date.now() + 590_000);
+        });
         it('exchanges OTP code for credentials and refreshes with refresh_token', async () => {
             vi.spyOn(outboundPolicy, 'assertSafeOAuthUrl').mockImplementation(async (rawUrl) => new URL(rawUrl));
             vi.spyOn(outboundPolicy, 'getOAuthAxiosRequestConfig').mockReturnValue({});
@@ -745,6 +774,8 @@ describe('otp auth helpers', () => {
                 expect(refreshRes.value.refresh_token).toBe('ref-1');
             }
             expect(postSpy).toHaveBeenCalledTimes(2);
+            expect(postSpy.mock.calls[0]?.[2]).not.toHaveProperty('maxRedirects');
+            expect(postSpy.mock.calls[1]?.[2]).not.toHaveProperty('maxRedirects');
         });
 
         it('supports config-driven cookie + header extraction, request cookie forwarding, and headless auto_relogin', async () => {

@@ -212,7 +212,6 @@ export function extractResponseHeaderValues(headers: Record<string, any>, entrie
                 }
                 if ((parsed.expiryTime() ?? Infinity) <= Date.now()) {
                     cookiePairs.delete(parsed.key);
-                    delete result[parsed.key];
                     continue;
                 }
                 const pair = parsed.cookieString();
@@ -221,7 +220,6 @@ export function extractResponseHeaderValues(headers: Record<string, any>, entrie
                     if (eqIdx > 0) {
                         const cookieName = pair.slice(0, eqIdx).trim();
                         const cookieValue = pair.slice(eqIdx + 1).trim();
-                        result[cookieName] = cookieValue;
                         cookiePairs.set(cookieName, cookieValue);
                     }
                 }
@@ -232,7 +230,11 @@ export function extractResponseHeaderValues(headers: Record<string, any>, entrie
     }
 
     if (cookiePairs.size > 0) {
-        result['_cookies'] = Array.from(cookiePairs, ([name, value]) => `${name}=${value}`).join('; ');
+        return {
+            ...Object.fromEntries(cookiePairs),
+            ...result,
+            _cookies: Array.from(cookiePairs, ([name, value]) => `${name}=${value}`).join('; ')
+        };
     }
     return result;
 }
@@ -341,7 +343,16 @@ export function restoreCookieJar(serialized?: string): CookieJar {
     return serialized ? CookieJar.deserializeSync(serialized) : new CookieJar();
 }
 
-export function applyResponseCookies(jar: CookieJar, headers: Record<string, unknown> | undefined, url: string, destinationUrl = url): boolean {
+/** Returns live cookies across all paths without selecting a destination or updating access times. */
+export function getActiveCookies(jar: CookieJar): Cookie[] {
+    const now = Date.now();
+    return jar.serializeSync().cookies.flatMap((entry) => {
+        const cookie = Cookie.fromJSON(entry);
+        return cookie && (cookie.expiryTime() ?? Infinity) > now ? [cookie] : [];
+    });
+}
+
+export function applyResponseCookies(jar: CookieJar, headers: Record<string, unknown> | undefined, url: string): boolean {
     const value = headers && getHeaderCaseInsensitive(headers, 'set-cookie');
     const issued = new Map<string, string>();
     for (const header of Array.isArray(value) ? value : [value]) {
@@ -358,7 +369,7 @@ export function applyResponseCookies(jar: CookieJar, headers: Record<string, unk
             }
         }
     }
-    return jar.getCookiesSync(destinationUrl).some((cookie) => issued.get(JSON.stringify([cookie.domain, cookie.path, cookie.key])) === cookie.value);
+    return getActiveCookies(jar).some((cookie) => issued.get(JSON.stringify([cookie.domain, cookie.path, cookie.key])) === cookie.value);
 }
 
 export function getScopedCookieHeader(serialized: string, url: string): string {
