@@ -1,3 +1,5 @@
+import { Cookie, CookieJar } from 'tough-cookie';
+
 import { Err, Ok, redactHeaders, redactObjectOrString, redactURL } from '@nangohq/utils';
 
 import { NangoInternalError } from './error.js';
@@ -184,4 +186,192 @@ export async function loggedFetch<TBody>(
 
         return Err(new NangoInternalError('fetch_unknown_error', { cause: err }));
     }
+}
+
+/**
+ * Extracts configured response headers (including RFC 6265 `set-cookie` pairs merged under `_cookies`).
+ * Lookup is case-insensitive to handle varying HTTP client header normalization.
+ */
+export function extractResponseHeaderValues(headers: Record<string, any>, entries: string[]): Record<string, string> {
+    const result: Record<string, string> = {};
+    const cookiePairs = new Map<string, string>();
+
+    for (const headerName of entries) {
+        const normalized = headerName.toLowerCase();
+        const value = getHeaderCaseInsensitive(headers, normalized);
+        if (!value) {
+            continue;
+        }
+
+        if (normalized === 'set-cookie') {
+            const cookies = Array.isArray(value) ? value : [value];
+            for (const cookie of cookies) {
+                const parsed = typeof cookie === 'string' ? Cookie.parse(cookie) : undefined;
+                if (!parsed) {
+                    continue;
+                }
+                if ((parsed.expiryTime() ?? Infinity) <= Date.now()) {
+                    cookiePairs.delete(parsed.key);
+                    continue;
+                }
+                const pair = parsed.cookieString();
+                if (pair) {
+                    const eqIdx = pair.indexOf('=');
+                    if (eqIdx > 0) {
+                        const cookieName = pair.slice(0, eqIdx).trim();
+                        const cookieValue = pair.slice(eqIdx + 1).trim();
+                        cookiePairs.set(cookieName, cookieValue);
+                    }
+                }
+            }
+        } else {
+            result[headerName] = Array.isArray(value) ? (value[0] as string) : String(value);
+        }
+    }
+
+    if (cookiePairs.size > 0) {
+        return {
+            ...Object.fromEntries(cookiePairs),
+            ...result,
+            _cookies: Array.from(cookiePairs, ([name, value]) => `${name}=${value}`).join('; ')
+        };
+    }
+    return result;
+}
+
+/**
+ * Merges one or more serialized `Cookie` header strings (`a=1; b=2`).
+ * Later entries overwrite earlier entries with the same cookie name.
+ */
+export function mergeCookieHeaders(...cookieHeaders: Array<string | undefined>): string | undefined {
+    const cookieMap = new Map<string, string>();
+
+    for (const header of cookieHeaders) {
+        if (!header) {
+            continue;
+        }
+        for (const segment of header.split(';')) {
+            const eqIdx = segment.indexOf('=');
+            if (eqIdx <= 0) {
+                continue;
+            }
+            const name = segment.slice(0, eqIdx).trim();
+            const value = segment.slice(eqIdx + 1).trim();
+            if (name) {
+                cookieMap.set(name, value);
+            }
+        }
+    }
+
+    if (cookieMap.size === 0) {
+        return undefined;
+    }
+    return Array.from(cookieMap, ([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function getHeaderCaseInsensitive(headers: Record<string, any>, targetName: string): unknown {
+    const lowerTarget = targetName.toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === lowerTarget) {
+            return value;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Parses `Set-Cookie` headers and returns the earliest valid future expiration date.
+ * Per RFC 6265 §5.2.2, `Max-Age` takes precedence over `Expires` on the same cookie.
+ * Deletion cookies (`Max-Age <= 0` or past `Expires`) are ignored.
+ */
+export function parseEarliestCookieExpiration(headers: Record<string, any> | undefined, nowMs = Date.now()): Date | undefined {
+    if (!headers) {
+        return undefined;
+    }
+    const rawSetCookie = getHeaderCaseInsensitive(headers, 'set-cookie');
+    if (!rawSetCookie) {
+        return undefined;
+    }
+
+    const cookies = Array.isArray(rawSetCookie) ? rawSetCookie : [rawSetCookie];
+    let earliestMs: number | undefined;
+
+    for (const cookie of cookies) {
+        if (typeof cookie !== 'string') {
+            continue;
+        }
+        const attributes = cookie.split(';').slice(1);
+        let maxAgeMs: number | undefined;
+        let hasMaxAge = false;
+        let expiresMs: number | undefined;
+
+        for (const attr of attributes) {
+            const eqIdx = attr.indexOf('=');
+            if (eqIdx <= 0) {
+                continue;
+            }
+            const key = attr.slice(0, eqIdx).trim().toLowerCase();
+            const value = attr.slice(eqIdx + 1).trim();
+
+            if (key === 'max-age') {
+                if (/^-?\d+$/.test(value)) {
+                    hasMaxAge = true;
+                    const seconds = Number(value);
+                    if (Number.isSafeInteger(seconds) && seconds > 0) {
+                        maxAgeMs = nowMs + seconds * 1_000;
+                    }
+                }
+            } else if (key === 'expires') {
+                const parsed = Date.parse(value);
+                if (!Number.isNaN(parsed) && parsed > nowMs) {
+                    expiresMs = parsed;
+                }
+            }
+        }
+
+        const candidateMs = hasMaxAge ? maxAgeMs : expiresMs;
+        if (candidateMs !== undefined && (earliestMs === undefined || candidateMs < earliestMs)) {
+            earliestMs = candidateMs;
+        }
+    }
+
+    return earliestMs !== undefined ? new Date(earliestMs) : undefined;
+}
+
+/** Restore scoped session state; never infer scope from a flattened Cookie header. */
+export function restoreCookieJar(serialized?: string): CookieJar {
+    return serialized ? CookieJar.deserializeSync(serialized) : new CookieJar();
+}
+
+/** Returns live cookies across all paths without selecting a destination or updating access times. */
+export function getActiveCookies(jar: CookieJar): Cookie[] {
+    const now = Date.now();
+    return jar.serializeSync().cookies.flatMap((entry) => {
+        const cookie = Cookie.fromJSON(entry);
+        return cookie && (cookie.expiryTime() ?? Infinity) > now ? [cookie] : [];
+    });
+}
+
+export function applyResponseCookies(jar: CookieJar, headers: Record<string, unknown> | undefined, url: string): boolean {
+    const value = headers && getHeaderCaseInsensitive(headers, 'set-cookie');
+    const issued = new Map<string, string>();
+    for (const header of Array.isArray(value) ? value : [value]) {
+        if (typeof header !== 'string') {
+            continue;
+        }
+        const cookie = jar.setCookieSync(header, url, { ignoreError: true });
+        if (cookie) {
+            const key = JSON.stringify([cookie.domain, cookie.path, cookie.key]);
+            if ((cookie.expiryTime() ?? Infinity) > Date.now() && cookie.value) {
+                issued.set(key, cookie.value);
+            } else {
+                issued.delete(key);
+            }
+        }
+    }
+    return getActiveCookies(jar).some((cookie) => issued.get(JSON.stringify([cookie.domain, cookie.path, cookie.key])) === cookie.value);
+}
+
+export function getScopedCookieHeader(serialized: string, url: string): string {
+    return restoreCookieJar(serialized).getCookieStringSync(url);
 }

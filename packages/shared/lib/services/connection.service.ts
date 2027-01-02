@@ -5,6 +5,7 @@ import ms from 'ms';
 import { v4 as uuidv4 } from 'uuid';
 
 import db, { dbNamespace } from '@nangohq/database';
+import { getKVStore } from '@nangohq/kvstore';
 import { logContextGetter } from '@nangohq/logs';
 import { getProvider } from '@nangohq/providers';
 import { axiosInstance as axios, Err, getLogger, Ok, stringifyError } from '@nangohq/utils';
@@ -21,7 +22,7 @@ import { getFreshOAuth2Credentials } from '../clients/oauth2.client.js';
 import providerClient from '../clients/provider.client.js';
 import { getEncryptionManager } from '../utils/encryption.manager.js';
 import { ConnectionCreationCappedError, NangoError } from '../utils/error.js';
-import { loggedFetch } from '../utils/http.js';
+import { extractResponseHeaderValues, loggedFetch } from '../utils/http.js';
 import {
     extractStepNumber,
     extractValueByPath,
@@ -2628,9 +2629,19 @@ export class ConnectionService {
 
             return { success: true, error: null, response: refreshed };
         } else if (provider.auth_mode === 'OTP') {
+            const otpProvider = provider as ProviderOtp;
+            let challengeStore: otpClient.OtpChallengeStore | undefined;
+            if (otpProvider.otp?.auto_relogin === true) {
+                const kv = await getKVStore('system');
+                challengeStore = new otpClient.OtpChallengeStore(kv, getEncryptionManager());
+            }
             const refreshedResult = await otpClient.refreshOtpCredentials({
-                provider: provider as ProviderOtp,
-                credentials: connection.credentials as OtpCredentials
+                provider: otpProvider,
+                credentials: connection.credentials as OtpCredentials,
+                providerConfig,
+                environmentId: connection.environment_id,
+                connectionId: connection.connection_id,
+                challengeStore
             });
             if (refreshedResult.isErr()) {
                 return { success: false, error: refreshedResult.error, response: null };
@@ -2811,41 +2822,7 @@ export function applyIntegrationConfigToTwoStepCredentials(
     return { ...dynamicCredentials, ...overrides };
 }
 
-export function extractResponseHeaderValues(headers: Record<string, any>, entries: string[]): Record<string, string> {
-    const result: Record<string, string> = {};
-    const cookiePairs: string[] = [];
-
-    for (const headerName of entries) {
-        const normalized = headerName.toLowerCase();
-        const value = headers[normalized];
-        if (!value) {
-            continue;
-        }
-
-        if (normalized === 'set-cookie') {
-            const cookies = Array.isArray(value) ? value : [value];
-            for (const cookie of cookies) {
-                const [pair] = (cookie as string).split(';');
-                if (pair) {
-                    const eqIdx = pair.indexOf('=');
-                    if (eqIdx > 0) {
-                        const cookieName = pair.slice(0, eqIdx).trim();
-                        const cookieValue = pair.slice(eqIdx + 1).trim();
-                        result[cookieName] = cookieValue;
-                        cookiePairs.push(`${cookieName}=${cookieValue}`);
-                    }
-                }
-            }
-        } else {
-            result[headerName] = Array.isArray(value) ? (value[0] as string) : String(value);
-        }
-    }
-
-    if (cookiePairs.length > 0) {
-        result['_cookies'] = cookiePairs.join('; ');
-    }
-    return result;
-}
+export { extractResponseHeaderValues };
 
 function toRetrievedConnection(connectionWithDetails: ConnectionDetails<ConnectionWithoutCredentials>, credentials?: AllAuthCredentials): RetrievedConnection {
     return {

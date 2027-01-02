@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-import { axiosInstance as axios, Err, getLogger, Ok, stringifyError } from '@nangohq/utils';
+import { axiosInstance as axios, Err, getLogger, Ok } from '@nangohq/utils';
 
 import * as imapClient from '../clients/imap.client.js';
 import * as jmapClient from '../clients/jmap.client.js';
@@ -8,6 +8,7 @@ import * as smsGateClient from '../clients/smsGate.client.js';
 import { envs } from '../env.js';
 import { assertSafeOAuthUrl, getOAuthAxiosRequestConfig } from '../services/proxy/outbound-policy.js';
 import { NangoError } from '../utils/error.js';
+import { applyResponseCookies, extractResponseHeaderValues, getActiveCookies, getScopedCookieHeader, restoreCookieJar } from '../utils/http.js';
 
 import type { Config as ProviderConfig } from '../models/Provider.js';
 import type { EncryptionManager } from '../utils/encryption.manager.js';
@@ -801,6 +802,7 @@ function getByPath(obj: unknown, path?: string): unknown {
 
 /**
  * Optionally triggers the target provider's OTP delivery endpoint (`provider.otp.request_otp_url`).
+ * When `token_response_headers` includes `set-cookie`, captures session/CSRF cookies for the verify step.
  */
 export async function requestOtpCode({
     provider,
@@ -812,10 +814,10 @@ export async function requestOtpCode({
     settings: OtpIntegrationSettings;
     recipient: string;
     extraParams?: Record<string, string> | undefined;
-}): Promise<Result<void, NangoError>> {
+}): Promise<Result<{ cookies?: string | undefined; cookieJar?: string | undefined }, NangoError>> {
     const requestUrl = provider.otp?.request_otp_url;
     if (!requestUrl) {
-        return Ok(undefined);
+        return Ok({});
     }
 
     try {
@@ -828,35 +830,112 @@ export async function requestOtpCode({
             channel: settings.channel
         };
         const { data, contentType } = encodeRequestBody(payload, bodyFormat);
-        await axios.post(requestUrl, data, {
+        const wantsCookies = capturesCookies(provider);
+        const response = await axios.post(requestUrl, data, {
             headers: {
                 'content-type': contentType,
                 ...provider.otp?.request_otp_headers
             },
-            ...getOAuthAxiosRequestConfig()
+            ...getOAuthAxiosRequestConfig(),
+            ...(wantsCookies ? { maxRedirects: 0 } : {})
         });
-        return Ok(undefined);
+
+        if (wantsCookies && response.headers) {
+            const jar = restoreCookieJar();
+            applyResponseCookies(jar, response.headers, requestUrl);
+            return Ok({ cookies: jar.getCookieStringSync(requestUrl) || undefined, cookieJar: JSON.stringify(jar.serializeSync()) });
+        }
+
+        return Ok({});
     } catch (err) {
-        logger.error('Failed to request OTP code from target provider', { error: stringifyError(err) });
-        return Err(new NangoError('otp_request_failed', { message: stringifyError(err) }));
+        logger.error('Failed to request OTP code from target provider', { errorType: err instanceof Error ? err.name : 'unknown' });
+        return Err(new NangoError('otp_request_failed'));
     }
 }
 
-function parseTokenResponse(data: unknown, provider: ProviderOtp, channel: OtpChannel, recipient: string): Result<OtpCredentials, NangoError> {
+function capturesCookies(provider: ProviderOtp): boolean {
+    return provider.otp?.token_response_headers?.some((header) => header.toLowerCase() === 'set-cookie') ?? false;
+}
+
+function hasHeaderCaseInsensitive(headers: Record<string, string> | undefined, targetName: string): boolean {
+    if (!headers) {
+        return false;
+    }
+    const lowerTarget = targetName.toLowerCase();
+    return Object.keys(headers).some((key) => key.toLowerCase() === lowerTarget);
+}
+
+/**
+ * Config-driven parser for OTP verify/refresh responses.
+ * Extracts body tokens, `Set-Cookie` pairs (merged with `initialCookies` under `_cookies`),
+ * and any other configured `token_response_headers`.
+ * Succeeds if at least one configured artifact (`token`, `_cookies`, or captured header) is present.
+ */
+function parseOtpVerifyResponse({
+    data,
+    headers,
+    provider,
+    channel,
+    recipient,
+    cookieJar,
+    responseUrl
+}: {
+    data: unknown;
+    headers?: Record<string, any> | undefined;
+    provider: ProviderOtp;
+    channel: OtpChannel;
+    recipient: string;
+    cookieJar?: string | undefined;
+    responseUrl: string;
+}): Result<OtpCredentials, NangoError> {
     const mapping = provider.otp?.token_response;
-    const tokenValue = mapping ? getByPath(data, mapping.token) : getByPath(data, 'access_token') ?? getByPath(data, 'token');
-    if (typeof tokenValue !== 'string' || !tokenValue) {
-        return Err(new NangoError('otp_verify_failed', { message: 'OTP verification response missing token' }));
+    const responseHeadersConfig = provider.otp?.token_response_headers;
+
+    const shouldReadBodyDefaults = Boolean(mapping) || !responseHeadersConfig?.length;
+    const rawToken = mapping ? getByPath(data, mapping.token) : shouldReadBodyDefaults ? (getByPath(data, 'access_token') ?? getByPath(data, 'token')) : undefined;
+    const token = typeof rawToken === 'string' && rawToken ? rawToken : undefined;
+
+    const rawRefreshToken = mapping?.refresh_token
+        ? getByPath(data, mapping.refresh_token)
+        : shouldReadBodyDefaults
+          ? getByPath(data, 'refresh_token')
+          : undefined;
+    const refreshToken = typeof rawRefreshToken === 'string' && rawRefreshToken ? rawRefreshToken : undefined;
+
+    const wantsCookies = capturesCookies(provider);
+    const jar = restoreCookieJar(wantsCookies ? cookieJar : undefined);
+    const issuedCookies = wantsCookies && applyResponseCookies(jar, headers, responseUrl);
+    const activeCookies = wantsCookies ? getActiveCookies(jar) : [];
+    // The flattened representation is for compatibility only. Proxy requests select cookies from the jar using the actual URL.
+    const mergedCookies = wantsCookies ? jar.getCookieStringSync(responseUrl) : undefined;
+    const capturedHeaders: Record<string, string> = {};
+
+    if (responseHeadersConfig?.length && headers) {
+        const extracted = extractResponseHeaderValues(headers, responseHeadersConfig);
+
+        for (const headerName of responseHeadersConfig) {
+            if (headerName.toLowerCase() === 'set-cookie') {
+                continue;
+            }
+            const value = extracted[headerName];
+            if (value !== undefined) {
+                capturedHeaders[headerName] = value;
+            }
+        }
     }
 
-    const refreshTokenValue = mapping?.refresh_token
-        ? getByPath(data, mapping.refresh_token)
-        : getByPath(data, 'refresh_token');
+    const hasCapturedHeaders = Object.keys(capturedHeaders).length > 0;
+    if (!token && !issuedCookies && !hasCapturedHeaders) {
+        return Err(new NangoError('otp_verify_failed', { message: 'OTP verification response did not contain any configured credentials' }));
+    }
 
+    // Expiry priority: 1) body token_expiration, 2) earliest future Set-Cookie expiry, 3) session_ttl_seconds fallback
     let expiresAt: Date | undefined;
     const rawExpiry = mapping?.token_expiration
         ? getByPath(data, mapping.token_expiration)
-        : getByPath(data, 'expires_in') ?? getByPath(data, 'expires_at');
+        : shouldReadBodyDefaults
+          ? (getByPath(data, 'expires_in') ?? getByPath(data, 'expires_at'))
+          : undefined;
 
     if (rawExpiry !== undefined && rawExpiry !== null) {
         if (mapping?.token_expiration_strategy === 'expireIn' || (typeof rawExpiry === 'number' && !mapping?.token_expiration_strategy)) {
@@ -872,15 +951,34 @@ function parseTokenResponse(data: unknown, provider: ProviderOtp, channel: OtpCh
         }
     }
 
-    return Ok({
+    if (activeCookies.length > 0) {
+        const expiry = Math.min(...activeCookies.map((cookie) => cookie.expiryTime() ?? Infinity));
+        if (Number.isFinite(expiry) && (!expiresAt || expiry < expiresAt.getTime())) {
+            expiresAt = new Date(expiry);
+        }
+    }
+
+    if (!expiresAt) {
+        const fallbackTtl = provider.otp?.session_ttl_seconds;
+        if (typeof fallbackTtl === 'number' && Number.isFinite(fallbackTtl) && fallbackTtl > 0) {
+            expiresAt = new Date(Date.now() + fallbackTtl * 1_000);
+        }
+    }
+
+    const credentials: OtpCredentials = {
         type: 'OTP',
         raw: (data && typeof data === 'object' ? (data as Record<string, unknown>) : {}) as Record<string, any>,
         channel,
         recipient,
-        token: tokenValue,
-        refresh_token: typeof refreshTokenValue === 'string' && refreshTokenValue ? refreshTokenValue : undefined,
+        ...(token ? { token } : {}),
+        ...(refreshToken ? { refresh_token: refreshToken } : {}),
+        ...(mergedCookies ? { _cookies: mergedCookies } : {}),
+        ...(activeCookies.length > 0 ? { cookie_jar: JSON.stringify(jar.serializeSync()) } : {}),
+        ...(hasCapturedHeaders ? { headers: capturedHeaders } : {}),
         expires_at: expiresAt
-    });
+    };
+
+    return Ok(credentials);
 }
 
 /**
@@ -891,13 +989,15 @@ export async function verifyOtpAndExchangeToken({
     settings,
     recipient,
     code,
-    extraParams
+    extraParams,
+    cookieJar
 }: {
     provider: ProviderOtp;
     settings: OtpIntegrationSettings;
     recipient: string;
     code: string;
     extraParams?: Record<string, string> | undefined;
+    cookieJar?: string | undefined;
 }): Promise<Result<OtpCredentials, NangoError>> {
     const verifyUrl = provider.otp?.verify_otp_url;
     if (!verifyUrl) {
@@ -915,60 +1015,216 @@ export async function verifyOtpAndExchangeToken({
             code
         };
         const { data, contentType } = encodeRequestBody(payload, bodyFormat);
+        const customHeaders = provider.otp?.verify_otp_headers;
+        const initialCookies = cookieJar ? getScopedCookieHeader(cookieJar, verifyUrl) : undefined;
+        const headers: Record<string, string> = {
+            'content-type': contentType,
+            ...customHeaders,
+            ...(initialCookies && !hasHeaderCaseInsensitive(customHeaders, 'cookie') ? { cookie: initialCookies } : {})
+        };
         const response = await axios.post(verifyUrl, data, {
-            headers: {
-                'content-type': contentType,
-                ...provider.otp?.verify_otp_headers
-            },
-            ...getOAuthAxiosRequestConfig()
+            headers,
+            ...getOAuthAxiosRequestConfig(),
+            ...(capturesCookies(provider) || cookieJar ? { maxRedirects: 0 } : {})
         });
-        return parseTokenResponse(response.data, provider, settings.channel, recipient);
+        return parseOtpVerifyResponse({
+            data: response.data,
+            headers: response.headers as Record<string, any>,
+            provider,
+            channel: settings.channel,
+            recipient,
+            cookieJar,
+            responseUrl: verifyUrl
+        });
     } catch (err) {
-        logger.error('Failed to verify OTP code', { error: stringifyError(err) });
-        return Err(new NangoError('otp_verify_failed', { message: stringifyError(err) }));
+        logger.error('Failed to verify OTP code', { errorType: err instanceof Error ? err.name : 'unknown' });
+        return Err(new NangoError('otp_verify_failed'));
     }
 }
 
 /**
- * Refreshes OTP credentials using `provider.otp.refresh_url` and `credentials.refresh_token`.
+ * Single composable OTP login step owning the full challenge lifecycle:
+ * `getOtpSettings` -> `stream` guard -> `createChallenge` -> `requestOtpCode` -> `waitForOtpCode` -> `verifyOtpAndExchangeToken` -> `cleanupChallenge`.
+ * Reused by both initial authentication (`postOtp.ts`) and headless `auto_relogin` (`refreshOtpCredentials`).
+ */
+export async function executeOtpLogin({
+    provider,
+    providerConfig,
+    environmentId,
+    connectionId,
+    recipient,
+    channelOverride,
+    extraParams,
+    challengeStore,
+    signal,
+    fetchMessages
+}: {
+    provider: ProviderOtp;
+    providerConfig: ProviderConfig;
+    environmentId: number;
+    connectionId: string;
+    recipient: string;
+    channelOverride?: OtpChannel | undefined;
+    extraParams?: Record<string, string> | undefined;
+    challengeStore: OtpChallengeStore;
+    signal?: AbortSignal | undefined;
+    fetchMessages?: FetchMessagesFn | undefined;
+}): Promise<Result<OtpCredentials, NangoError>> {
+    const settingsResult = getOtpSettings(providerConfig, provider, channelOverride);
+    if (settingsResult.isErr()) {
+        return Err(settingsResult.error);
+    }
+    const settings = settingsResult.value;
+
+    if (settings.transportMode === 'stream') {
+        return Err(new NangoError('unsupported_otp_transport', { message: 'OTP stream transport is not implemented' }));
+    }
+
+    const challengeResult = await challengeStore.createChallenge({
+        environmentId,
+        providerConfigKey: providerConfig.unique_key,
+        connectionId,
+        channel: settings.channel,
+        providerId: settings.providerId,
+        transportMode: settings.transportMode,
+        recipient,
+        senderFilter: settings.senderFilter,
+        subjectPattern: settings.subjectPattern,
+        otpPattern: settings.otpPattern,
+        timeoutMs: settings.timeoutMs
+    });
+    if (challengeResult.isErr()) {
+        return Err(challengeResult.error);
+    }
+    const challenge = challengeResult.value;
+
+    try {
+        const requestResult = await requestOtpCode({
+            provider,
+            settings,
+            recipient: challenge.recipient,
+            extraParams
+        });
+        if (requestResult.isErr()) {
+            return Err(requestResult.error);
+        }
+
+        const otpResult = await waitForOtpCode({
+            store: challengeStore,
+            challenge,
+            settings,
+            signal,
+            fetchMessages
+        });
+        if (otpResult.isErr()) {
+            return Err(otpResult.error);
+        }
+
+        const verified = await verifyOtpAndExchangeToken({
+            provider,
+            settings,
+            recipient: challenge.recipient,
+            code: otpResult.value,
+            extraParams,
+            cookieJar: requestResult.value.cookieJar
+        });
+        if (verified.isErr()) {
+            return verified;
+        }
+        const loginParams = Object.fromEntries(
+            (provider.otp?.relogin_params ?? [])
+                .filter((key) => !['code', 'otp', 'recipient', 'channel'].includes(key.toLowerCase()) && Object.hasOwn(extraParams ?? {}, key))
+                .map((key) => [key, extraParams?.[key] ?? ''])
+        );
+        return Ok({ ...verified.value, ...(Object.keys(loginParams).length ? { login_params: loginParams } : {}) });
+    } finally {
+        await challengeStore.cleanupChallenge(challenge);
+    }
+}
+
+/**
+ * Refreshes OTP credentials using `provider.otp.refresh_url` + `credentials.refresh_token`,
+ * or runs headless `executeOtpLogin` when `provider.otp.auto_relogin` is enabled.
  */
 export async function refreshOtpCredentials({
     provider,
-    credentials
+    credentials,
+    providerConfig,
+    environmentId,
+    connectionId,
+    challengeStore,
+    signal,
+    fetchMessages
 }: {
     provider: ProviderOtp;
     credentials: OtpCredentials;
+    providerConfig?: ProviderConfig | undefined;
+    environmentId?: number | undefined;
+    connectionId?: string | undefined;
+    challengeStore?: OtpChallengeStore | undefined;
+    signal?: AbortSignal | undefined;
+    fetchMessages?: FetchMessagesFn | undefined;
 }): Promise<Result<OtpCredentials, NangoError>> {
     const refreshUrl = provider.otp?.refresh_url;
-    if (!refreshUrl || !credentials.refresh_token) {
-        return Err(new NangoError('refresh_token_external_error', { message: 'OTP connection cannot be refreshed; re-authentication is required' }));
+    if (refreshUrl && credentials.refresh_token) {
+        try {
+            await assertSafeOAuthUrl(refreshUrl);
+            const bodyFormat = provider.otp?.body_format ?? 'json';
+            const payload: Record<string, unknown> = {
+                ...provider.otp?.refresh_token_params,
+                refresh_token: credentials.refresh_token
+            };
+            const { data, contentType } = encodeRequestBody(payload, bodyFormat);
+            const refreshCookies = credentials.cookie_jar ? getScopedCookieHeader(credentials.cookie_jar, refreshUrl) : undefined;
+            const response = await axios.post(refreshUrl, data, {
+                headers: {
+                    'content-type': contentType,
+                    ...provider.otp?.refresh_token_headers,
+                    ...(refreshCookies && !hasHeaderCaseInsensitive(provider.otp?.refresh_token_headers, 'cookie') ? { cookie: refreshCookies } : {})
+                },
+                ...getOAuthAxiosRequestConfig(),
+                ...(capturesCookies(provider) || credentials.cookie_jar ? { maxRedirects: 0 } : {})
+            });
+            const parsed = parseOtpVerifyResponse({
+                data: response.data,
+                headers: response.headers as Record<string, any>,
+                provider,
+                channel: credentials.channel,
+                recipient: credentials.recipient,
+                cookieJar: credentials.cookie_jar,
+                responseUrl: refreshUrl
+            });
+            if (parsed.isErr()) {
+                return parsed;
+            }
+            return Ok({
+                ...parsed.value,
+                refresh_token: parsed.value.refresh_token ?? credentials.refresh_token,
+                login_params: credentials.login_params
+            });
+        } catch (err) {
+            logger.error('Failed to refresh OTP credentials', { errorType: err instanceof Error ? err.name : 'unknown' });
+            return Err(new NangoError('refresh_token_external_error'));
+        }
     }
 
-    try {
-        await assertSafeOAuthUrl(refreshUrl);
-        const bodyFormat = provider.otp?.body_format ?? 'json';
-        const payload: Record<string, unknown> = {
-            ...provider.otp?.refresh_token_params,
-            refresh_token: credentials.refresh_token
-        };
-        const { data, contentType } = encodeRequestBody(payload, bodyFormat);
-        const response = await axios.post(refreshUrl, data, {
-            headers: {
-                'content-type': contentType,
-                ...provider.otp?.refresh_token_headers
-            },
-            ...getOAuthAxiosRequestConfig()
-        });
-        const parsed = parseTokenResponse(response.data, provider, credentials.channel, credentials.recipient);
-        if (parsed.isErr()) {
-            return parsed;
+    if (provider.otp?.auto_relogin === true) {
+        if (!providerConfig || environmentId === undefined || !connectionId || !challengeStore) {
+            return Err(new NangoError('invalid_otp_config', { message: 'OTP auto re-login requires integration config and challenge store' }));
         }
-        return Ok({
-            ...parsed.value,
-            refresh_token: parsed.value.refresh_token ?? credentials.refresh_token
+        return executeOtpLogin({
+            provider,
+            providerConfig,
+            environmentId,
+            connectionId,
+            recipient: credentials.recipient,
+            channelOverride: credentials.channel,
+            extraParams: credentials.login_params,
+            challengeStore,
+            signal,
+            fetchMessages
         });
-    } catch (err) {
-        logger.error('Failed to refresh OTP credentials', { error: stringifyError(err) });
-        return Err(new NangoError('refresh_token_external_error', { message: stringifyError(err) }));
     }
+
+    return Err(new NangoError('refresh_token_external_error', { message: 'OTP connection cannot be refreshed; re-authentication is required' }));
 }

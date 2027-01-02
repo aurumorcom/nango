@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 
 import FormData from 'form-data';
+import { CookieJar } from 'tough-cookie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getProvider } from '@nangohq/providers';
@@ -2479,6 +2480,96 @@ describe('buildProxyHeaders TWO_STEP', () => {
         const headers = buildProxyHeaders({ config, url: 'https://example.com', connection });
         expect(headers['authorization']).toBeUndefined();
         expect(headers['cookie']).toBe('B1SESSION=sess-token-123');
+    });
+});
+
+describe('OTP proxy auth headers', () => {
+    function makeCookieJar(cookies: string[]): string {
+        const jar = new CookieJar();
+        for (const cookie of cookies) {
+            jar.setCookieSync(cookie, 'https://valmo.example.com/');
+        }
+        return JSON.stringify(jar.serializeSync());
+    }
+    const otpBase = {
+        auth_mode: 'OTP' as const,
+        display_name: 'Valmo',
+        docs: ''
+    };
+
+    it('interpolates ${credentials._cookies} and suppresses Bearer when cookie header is configured', () => {
+        const config = getDefaultProxy({
+            provider: {
+                ...otpBase,
+                proxy: { base_url: 'https://valmo.example.com', headers: { cookie: '${credentials._cookies}' } }
+            }
+        });
+        const connection = getTestConnection({
+            credentials: {
+                type: 'OTP',
+                raw: {},
+                channel: 'sms',
+                recipient: '+14155550100',
+                token: 'ignored-token',
+                _cookies: 'csrf=1; session=s1',
+                cookie_jar: makeCookieJar(['csrf=1', 'session=s1'])
+            }
+        });
+        const headers = buildProxyHeaders({ config, url: 'https://valmo.example.com/api', connection });
+        expect(headers['authorization']).toBeUndefined();
+        expect(headers['cookie']).toBe('csrf=1; session=s1');
+    });
+
+    it('injects default cookie header when _cookies is present without custom proxy.headers.cookie', () => {
+        const config = getDefaultProxy({
+            provider: {
+                ...otpBase,
+                proxy: { base_url: 'https://valmo.example.com', headers: { 'x-token': '${accessToken}' } }
+            }
+        });
+        const connection = getTestConnection({
+            credentials: {
+                type: 'OTP',
+                raw: {},
+                channel: 'sms',
+                recipient: '+14155550100',
+                _cookies: 'session=s2',
+                cookie_jar: makeCookieJar(['session=s2'])
+            }
+        });
+        const headers = buildProxyHeaders({ config, url: 'https://valmo.example.com/api', connection });
+        expect(headers['authorization']).toBeUndefined();
+        expect(headers['cookie']).toBe('session=s2');
+    });
+
+    it('falls back to Bearer token or proxy_header_authorization for token-based OTP providers', () => {
+        const bearerConfig = getDefaultProxy({
+            provider: {
+                ...otpBase,
+                proxy: { base_url: 'https://api.example.com' }
+            }
+        });
+        const customConfig = getDefaultProxy({
+            provider: {
+                ...otpBase,
+                proxy: { base_url: 'https://api.example.com' },
+                otp: { verify_otp_url: 'https://api.example.com/verify', proxy_header_authorization: 'X-Session-Token' }
+            }
+        });
+        const connection = getTestConnection({
+            credentials: {
+                type: 'OTP',
+                raw: {},
+                channel: 'email',
+                recipient: 'alice@example.com',
+                token: 'tok-123'
+            }
+        });
+
+        expect(buildProxyHeaders({ config: bearerConfig, url: 'https://api.example.com/v1', connection })['authorization']).toBe('Bearer tok-123');
+        const customHeaders = buildProxyHeaders({ config: customConfig, url: 'https://api.example.com/v1', connection });
+        expect(customHeaders['authorization']).toBeUndefined();
+        expect(customHeaders['x-session-token']).toBe('tok-123');
     });
 });
 

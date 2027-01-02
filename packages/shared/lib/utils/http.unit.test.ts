@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { logContextGetter } from '@nangohq/logs';
 
-import { loggedFetch } from './http.js';
+import { applyResponseCookies, extractResponseHeaderValues, getScopedCookieHeader, loggedFetch, mergeCookieHeaders, parseEarliestCookieExpiration, restoreCookieJar } from './http.js';
 
 import type { BufferTransport } from '@nangohq/logs';
 import type { AddressInfo } from 'node:net';
@@ -456,5 +456,70 @@ describe('loggedFetch', () => {
                 }
             );
         });
+    });
+});
+
+describe('cookie & header utilities', () => {
+    it('preserves independent headers when a same-named cookie is deleted', () => {
+        const headers = {
+            'X-Session': 'header-credential',
+            'Set-Cookie': ['x-session=old', 'x-session=; Max-Age=0', 'route=one']
+        };
+        const expected = { 'x-session': 'header-credential', route: 'one', _cookies: 'route=one' };
+        expect(extractResponseHeaderValues(headers, ['x-session', 'set-cookie'])).toEqual(expected);
+        expect(extractResponseHeaderValues(headers, ['set-cookie', 'x-session'])).toEqual(expected);
+    });
+    it('enforces cookie scope and removes deleted cookies when restoring a session', () => {
+        const jar = restoreCookieJar();
+        const url = 'https://example.com/auth/login';
+        expect(applyResponseCookies(jar, { 'Set-Cookie': ['session=one; Secure; Path=/', 'csrf=two; Secure; Path=/auth'] }, url)).toBe(true);
+        const serialized = JSON.stringify(jar.serializeSync());
+        expect(getScopedCookieHeader(serialized, 'https://example.com/api')).toBe('session=one');
+        expect(getScopedCookieHeader(serialized, 'https://other.example.com/auth')).toBe('');
+        expect(getScopedCookieHeader(serialized, 'http://example.com/auth')).toBe('');
+        expect(applyResponseCookies(jar, { 'set-cookie': 'session=old; Max-Age=0; Path=/' }, url)).toBe(false);
+        expect(jar.getCookieStringSync('https://example.com/api')).toBe('');
+        expect(extractResponseHeaderValues({ 'Set-Cookie': ['a=1', 'a=old; Max-Age=0'], 'X-Custom': 'value' }, ['set-cookie', 'x-custom'])).toEqual({ 'x-custom': 'value' });
+    });
+    it('extractResponseHeaderValues handles multiple set-cookie headers and values containing =', () => {
+        const result = extractResponseHeaderValues(
+            {
+                'set-cookie': ['session=abc==; HttpOnly; Path=/', 'csrf=xyz123; Secure'],
+                'x-custom': 'val-1'
+            },
+            ['Set-Cookie', 'x-custom']
+        );
+        expect(result).toEqual({
+            session: 'abc==',
+            csrf: 'xyz123',
+            _cookies: 'session=abc==; csrf=xyz123',
+            'x-custom': 'val-1'
+        });
+    });
+
+    it('mergeCookieHeaders merges disjoint cookies, overwrites rotated ones, and skips malformed parts', () => {
+        expect(mergeCookieHeaders('csrf=1; session=old', 'invalid-segment; session=new==; other=2')).toBe('csrf=1; session=new==; other=2');
+        expect(mergeCookieHeaders(undefined, '')).toBeUndefined();
+    });
+
+    it('parseEarliestCookieExpiration prefers Max-Age over Expires and ignores deletion cookies', () => {
+        const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+        const soonExpires = new Date(nowMs + 60_000).toUTCString();
+        const laterExpires = new Date(nowMs + 3_600_000).toUTCString();
+
+        const expiry = parseEarliestCookieExpiration(
+            {
+                'Set-Cookie': [
+                    `cleared=0; Max-Age=0; Expires=${laterExpires}`,
+                    'past=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+                    `a=1; Max-Age=120; Expires=${soonExpires}`,
+                    `b=2; Expires=${laterExpires}`,
+                    'c=3; HttpOnly'
+                ]
+            },
+            nowMs
+        );
+        // Max-Age=120 overrides Expires=+60s on cookie `a`; deletion cookies `cleared` and `past` are ignored
+        expect(expiry?.getTime()).toBe(nowMs + 120_000);
     });
 });

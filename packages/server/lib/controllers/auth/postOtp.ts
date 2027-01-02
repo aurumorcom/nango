@@ -12,7 +12,6 @@ import {
     getEncryptionManager,
     getProvider,
     LogActionEnum,
-    NangoError,
     otpClient,
     syncEndUserToConnection
 } from '@nangohq/shared';
@@ -31,7 +30,7 @@ import { hmacCheck } from '../../utils/hmac.js';
 
 import type { LogContext } from '@nangohq/logs';
 import type { Config as ProviderConfig } from '@nangohq/shared';
-import type { AuthOperationType, Metadata, OtpChallengeRecord, PostPublicOtpAuthorization, ProviderOtp } from '@nangohq/types';
+import type { AuthOperationType, Metadata, PostPublicOtpAuthorization, ProviderOtp } from '@nangohq/types';
 import type { NextFunction } from 'express';
 
 const bodyValidation = z
@@ -95,8 +94,6 @@ export const postPublicOtpAuthorization = asyncWrapperWithEnvironment<PostPublic
     let logCtx: LogContext | undefined;
     let config: ProviderConfig | null = null;
     let attemptedOperation: AuthOperationType = 'unknown';
-    let challengeStore: otpClient.OtpChallengeStore | null = null;
-    let challenge: OtpChallengeRecord | null = null;
 
     const abortController = new AbortController();
     const onRequestClose = () => {
@@ -173,92 +170,33 @@ export const postPublicOtpAuthorization = asyncWrapperWithEnvironment<PostPublic
         await logCtx.enrichOperation({ integrationId: config.id!, integrationName: config.unique_key, providerName: config.provider });
 
         const otpProvider = provider as ProviderOtp;
-        const settingsResult = otpClient.getOtpSettings(config, otpProvider, body.channel);
-        if (settingsResult.isErr()) {
-            void logCtx.error('Invalid OTP settings', { error: settingsResult.error.type });
-            await logCtx.failed();
-            errorManager.errResFromNangoErr(res, settingsResult.error);
-            return;
-        }
-        const settings = settingsResult.value;
-        if (settings.transportMode === 'stream') {
-            const unsupportedErr = new NangoError('unsupported_otp_transport', { message: 'OTP stream transport is not implemented' });
-            void logCtx.error('Unsupported OTP transport', { error: unsupportedErr.type });
-            await logCtx.failed();
-            errorManager.errResFromNangoErr(res, unsupportedErr);
-            return;
-        }
-
         const kv = await getKVStore('system');
-        challengeStore = new otpClient.OtpChallengeStore(kv, getEncryptionManager());
+        const challengeStore = new otpClient.OtpChallengeStore(kv, getEncryptionManager());
 
-        const challengeResult = await challengeStore.createChallenge({
-            environmentId: environment.id,
-            providerConfigKey,
-            connectionId,
-            channel: settings.channel,
-            providerId: settings.providerId,
-            transportMode: settings.transportMode,
-            recipient: body.recipient,
-            senderFilter: settings.senderFilter,
-            subjectPattern: settings.subjectPattern,
-            otpPattern: settings.otpPattern,
-            timeoutMs: settings.timeoutMs
-        });
-        if (challengeResult.isErr()) {
-            void logCtx.error('Failed to create OTP challenge', { error: challengeResult.error.type });
-            await logCtx.failed();
-            errorManager.errResFromNangoErr(res, challengeResult.error);
-            return;
-        }
-        challenge = challengeResult.value;
-
-        const requestResult = await otpClient.requestOtpCode({
+        const loginResult = await otpClient.executeOtpLogin({
             provider: otpProvider,
-            settings,
-            recipient: challenge.recipient,
-            extraParams: body.params
-        });
-        if (requestResult.isErr()) {
-            void logCtx.error('Failed to request OTP code', { error: requestResult.error.type });
-            await logCtx.failed();
-            errorManager.errResFromNangoErr(res, requestResult.error);
-            return;
-        }
-
-        const otpResult = await otpClient.waitForOtpCode({
-            store: challengeStore,
-            challenge,
-            settings,
+            providerConfig: config,
+            environmentId: environment.id,
+            connectionId,
+            recipient: body.recipient,
+            channelOverride: body.channel,
+            extraParams: body.params,
+            challengeStore,
             signal: abortController.signal
         });
-        if (otpResult.isErr()) {
+        if (loginResult.isErr()) {
             if (abortController.signal.aborted) {
                 return;
             }
-            void logCtx.error('Timed out waiting for OTP code', { error: otpResult.error.type });
+            void logCtx.error('OTP login failed', { error: loginResult.error.type });
             await logCtx.failed();
-            errorManager.errResFromNangoErr(res, otpResult.error);
+            errorManager.errResFromNangoErr(res, loginResult.error);
             return;
         }
+        const credentials = loginResult.value;
 
-        const verifyResult = await otpClient.verifyOtpAndExchangeToken({
-            provider: otpProvider,
-            settings,
-            recipient: challenge.recipient,
-            code: otpResult.value,
-            extraParams: body.params
-        });
-        if (verifyResult.isErr()) {
-            void logCtx.error('Failed to verify OTP code', { error: verifyResult.error.type });
-            await logCtx.failed();
-            errorManager.errResFromNangoErr(res, verifyResult.error);
-            return;
-        }
-        const credentials = verifyResult.value;
-
-        connectionConfig['otp_channel'] = settings.channel;
-        connectionConfig['otp_recipient'] = challenge.recipient;
+        connectionConfig['otp_channel'] = credentials.channel;
+        connectionConfig['otp_recipient'] = credentials.recipient;
 
         const queueCreatedWebhook = await prepareConnectionCreatedWebhook({
             account,
@@ -396,8 +334,5 @@ export const postPublicOtpAuthorization = asyncWrapperWithEnvironment<PostPublic
         next(err);
     } finally {
         res.removeListener('close', onRequestClose);
-        if (challengeStore && challenge) {
-            await challengeStore.cleanupChallenge(challenge);
-        }
     }
 });

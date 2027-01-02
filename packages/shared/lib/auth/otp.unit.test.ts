@@ -8,6 +8,7 @@ import { axiosInstance as axios, Err, Ok } from '@nangohq/utils';
 import * as outboundPolicy from '../services/proxy/outbound-policy.js';
 import { NangoError } from '../utils/error.js';
 import {
+    executeOtpLogin,
     extractOtpCode,
     getOtpSettings,
     ingestInboundOtpMessage,
@@ -15,6 +16,7 @@ import {
     normalizeRecipient,
     OtpChallengeStore,
     refreshOtpCredentials,
+    requestOtpCode,
     runOtpPollingLoop,
     verifyOtpAndExchangeToken,
     waitForOtpCode
@@ -238,8 +240,8 @@ describe('otp auth helpers', () => {
             const rawStored = await kv.get(`otp:challenge:1:${first.value.challengeId}`);
             expect(rawStored).not.toContain('739104');
 
-            // Duplicate delivery is ignored
-            expect(await ingestInboundOtpMessage({ store, environmentId: 1, message: baseMsg })).toBe('duplicate');
+            // A resolved challenge ignores duplicate deliveries without replacing the stored code.
+            expect(await ingestInboundOtpMessage({ store, environmentId: 1, message: baseMsg })).toBe('already_resolved');
 
             // Second distinct message on already-received challenge returns already_resolved
             expect(
@@ -696,13 +698,43 @@ describe('otp auth helpers', () => {
     });
 
     describe('verifyOtpAndExchangeToken & refreshOtpCredentials', () => {
+        it('stores session cookies scoped to an API path even when verification and proxy base paths differ', async () => {
+            vi.spyOn(outboundPolicy, 'assertSafeOAuthUrl').mockImplementation(async (rawUrl) => new URL(rawUrl));
+            vi.spyOn(outboundPolicy, 'getOAuthAxiosRequestConfig').mockReturnValue({});
+            vi.spyOn(axios, 'post').mockResolvedValue({ data: {}, headers: { 'set-cookie': 'session=active; Path=/api; Secure; Max-Age=600' } });
+            const provider: ProviderOtp = {
+                ...baseProvider,
+                proxy: { base_url: 'https://example.com' },
+                otp: { verify_otp_url: 'https://example.com/auth/verify', token_response_headers: ['set-cookie'] }
+            };
+            const result = await verifyOtpAndExchangeToken({
+                provider,
+                settings: {
+                    channel: 'email',
+                    providerId: 'imap',
+                    transportMode: 'poll',
+                    timeoutMs: 5_000,
+                    pollIntervalMs: 1_000,
+                    clockSkewMs: 10_000,
+                    otpPattern: '\\b(\\d{6})\\b',
+                    clientConfig: {}
+                },
+                recipient: 'alice@example.com',
+                code: '123456'
+            });
+            const credentials = result.unwrap();
+            expect(credentials.cookie_jar).toBeDefined();
+            expect(credentials._cookies).toBeUndefined();
+            expect(credentials.expires_at?.getTime()).toBeGreaterThan(Date.now() + 590_000);
+        });
         it('exchanges OTP code for credentials and refreshes with refresh_token', async () => {
             vi.spyOn(outboundPolicy, 'assertSafeOAuthUrl').mockImplementation(async (rawUrl) => new URL(rawUrl));
             vi.spyOn(outboundPolicy, 'getOAuthAxiosRequestConfig').mockReturnValue({});
             const postSpy = vi
                 .spyOn(axios, 'post')
                 .mockResolvedValueOnce({
-                    data: { access_token: 'tok-1', refresh_token: 'ref-1', expires_in: 3600 }
+                    data: { access_token: 'tok-1', refresh_token: 'ref-1', expires_in: 3600 },
+                    headers: { 'set-cookie': 'unrelated=1; Max-Age=1' }
                 })
                 .mockResolvedValueOnce({
                     data: { access_token: 'tok-2', expires_in: 3600 }
@@ -729,6 +761,7 @@ describe('otp auth helpers', () => {
             expect(verifyRes.value.token).toBe('tok-1');
             expect(verifyRes.value.refresh_token).toBe('ref-1');
             expect(verifyRes.value.expires_at).toBeInstanceOf(Date);
+            expect(verifyRes.value.expires_at!.getTime()).toBeGreaterThan(Date.now() + 3_500_000);
 
             const refreshRes = await refreshOtpCredentials({
                 provider: baseProvider,
@@ -741,6 +774,163 @@ describe('otp auth helpers', () => {
                 expect(refreshRes.value.refresh_token).toBe('ref-1');
             }
             expect(postSpy).toHaveBeenCalledTimes(2);
+            expect(postSpy.mock.calls[0]?.[2]).not.toHaveProperty('maxRedirects');
+            expect(postSpy.mock.calls[1]?.[2]).not.toHaveProperty('maxRedirects');
+        });
+
+        it('supports config-driven cookie + header extraction, request cookie forwarding, and headless auto_relogin', async () => {
+            vi.spyOn(outboundPolicy, 'assertSafeOAuthUrl').mockImplementation(async (rawUrl) => new URL(rawUrl));
+            vi.spyOn(outboundPolicy, 'getOAuthAxiosRequestConfig').mockReturnValue({});
+
+            const cookieProvider: ProviderOtp = {
+                display_name: 'Valmo',
+                auth_mode: 'OTP',
+                docs: 'https://example.com',
+                otp: {
+                    default_channel: 'sms',
+                    default_transport: 'poll',
+                    auto_relogin: true,
+                    relogin_params: ['tenant'],
+                    token_response_headers: ['set-cookie', 'x-csrf-token'],
+                    session_ttl_seconds: 1800,
+                    request_otp_url: 'https://valmo.example.com/otp/request',
+                    verify_otp_url: 'https://valmo.example.com/otp/verify'
+                }
+            };
+
+            const postSpy = vi
+                .spyOn(axios, 'post')
+                .mockResolvedValueOnce({
+                    data: { ok: true },
+                    headers: { 'set-cookie': ['csrf=req1; HttpOnly; Path=/', 'session=pre; Path=/'] }
+                })
+                .mockResolvedValueOnce({
+                    data: { ok: true },
+                    headers: {
+                        'set-cookie': ['session=final==; Max-Age=600; HttpOnly; Path=/'],
+                        'x-csrf-token': 'hdr-csrf-1'
+                    }
+                });
+
+            const reqSettings = {
+                channel: 'sms' as const,
+                providerId: 'sms-gate' as const,
+                transportMode: 'poll' as const,
+                timeoutMs: 5_000,
+                pollIntervalMs: 1_000,
+                clockSkewMs: 10_000,
+                otpPattern: '\\b(\\d{4,8})\\b',
+                clientConfig: { otpProvider: 'sms-gate' }
+            };
+
+            const reqRes = await requestOtpCode({ provider: cookieProvider, settings: reqSettings, recipient: '+14155550100' });
+            expect(reqRes.isOk()).toBe(true);
+            if (reqRes.isErr()) return;
+            expect(reqRes.value.cookies).toBe('csrf=req1; session=pre');
+
+            const verifyRes = await verifyOtpAndExchangeToken({
+                provider: cookieProvider,
+                settings: reqSettings,
+                recipient: '+14155550100',
+                code: '123456',
+                cookieJar: reqRes.value.cookieJar
+            });
+            expect(verifyRes.isOk()).toBe(true);
+            if (verifyRes.isErr()) return;
+            expect(verifyRes.value.token).toBeUndefined();
+            expect(verifyRes.value._cookies).toBe('csrf=req1; session=final==');
+            expect(verifyRes.value.headers).toEqual({ 'x-csrf-token': 'hdr-csrf-1' });
+            expect(verifyRes.value.expires_at).toBeInstanceOf(Date);
+            expect(postSpy).toHaveBeenNthCalledWith(
+                2,
+                'https://valmo.example.com/otp/verify',
+                expect.anything(),
+                expect.objectContaining({
+                    headers: expect.objectContaining({ cookie: 'csrf=req1; session=pre' })
+                })
+            );
+
+            // Rejects stream transport before creating challenge or sending OTP
+            const kv = new InMemoryKVStore();
+            const store = new OtpChallengeStore(kv);
+            const streamRes = await executeOtpLogin({
+                provider: cookieProvider,
+                providerConfig: makeConfig({ otpProvider: 'imap', otpTransport: 'stream' }),
+                environmentId: 9,
+                connectionId: 'conn-stream',
+                recipient: 'alice@example.com',
+                channelOverride: 'email',
+                challengeStore: store
+            });
+            expect(streamRes.isErr()).toBe(true);
+            if (streamRes.isErr()) {
+                expect(streamRes.error.type).toBe('unsupported_otp_transport');
+            }
+
+            // Headless auto_relogin delegates to executeOtpLogin and cleans up challenge
+            postSpy
+                .mockResolvedValueOnce({
+                    data: { ok: true },
+                    headers: { 'set-cookie': ['csrf=fresh; HttpOnly'] }
+                })
+                .mockResolvedValueOnce({
+                    data: { ok: true },
+                    headers: { 'set-cookie': ['session=rotated; HttpOnly'] }
+                });
+
+            const reloginRes = await refreshOtpCredentials({
+                provider: cookieProvider,
+                credentials: { ...verifyRes.value, _cookies: 'stale=old', login_params: { tenant: 'tenant-1' } },
+                providerConfig: makeConfig({ otpProvider: 'sms-gate', otpTransport: 'poll', otpTimeoutMs: '5000' }),
+                environmentId: 10,
+                connectionId: 'conn-valmo',
+                challengeStore: store,
+                fetchMessages: async () =>
+                    Ok({
+                        messages: [
+                            {
+                                provider: 'sms-gate',
+                                channel: 'sms',
+                                messageId: 'relogin-otp-1',
+                                recipient: '+14155550100',
+                                body: 'Your Valmo OTP is 445566',
+                                receivedAt: new Date().toISOString()
+                            }
+                        ]
+                    })
+            });
+
+            expect(reloginRes.isOk()).toBe(true);
+            if (reloginRes.isOk()) {
+                // Must NOT carry stale=old from expired credentials
+                expect(reloginRes.value._cookies).toBe('csrf=fresh; session=rotated');
+                // Falls back to session_ttl_seconds (1800s) when Set-Cookie has no Max-Age/Expires
+                expect(reloginRes.value.expires_at).toBeInstanceOf(Date);
+            }
+            expect(await store.getPendingChallenge(10, 'sms', '+14155550100')).toBeNull();
+            expect(postSpy).toHaveBeenNthCalledWith(3, expect.any(String), expect.objectContaining({ tenant: 'tenant-1' }), expect.anything());
+            expect(postSpy).toHaveBeenNthCalledWith(4, expect.any(String), expect.objectContaining({ tenant: 'tenant-1' }), expect.anything());
+            postSpy.mockResolvedValueOnce({ data: { ok: false }, headers: {} });
+            const rejected = await verifyOtpAndExchangeToken({
+                provider: cookieProvider,
+                settings: reqSettings,
+                recipient: '+14155550100',
+                code: '123456',
+                cookieJar: reqRes.value.cookieJar
+            });
+            expect(rejected.isErr()).toBe(true);
+
+            postSpy.mockResolvedValueOnce({ data: {}, headers: { 'set-cookie': 'session=renewed; Path=/; Secure' } });
+            const renewed = await refreshOtpCredentials({
+                provider: { ...cookieProvider, otp: { ...cookieProvider.otp!, refresh_url: 'https://valmo.example.com/otp/refresh' } },
+                credentials: { ...verifyRes.value, refresh_token: 'refresh-token' }
+            });
+            expect(renewed.isOk()).toBe(true);
+            expect(postSpy).toHaveBeenLastCalledWith(
+                'https://valmo.example.com/otp/refresh',
+                expect.anything(),
+                expect.objectContaining({ headers: expect.objectContaining({ cookie: 'csrf=req1; session=final==' }) })
+            );
         });
     });
 });

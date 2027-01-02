@@ -17,12 +17,7 @@ const {
     mockGetConnection,
     mockGetProviderConfig,
     mockGetProvider,
-    mockGetOtpSettings,
-    mockRequestOtpCode,
-    mockWaitForOtpCode,
-    mockVerifyOtpAndExchangeToken,
-    mockCreateChallenge,
-    mockCleanupChallenge,
+    mockExecuteOtpLogin,
     mockErrResFromNangoErr,
     mockReport,
     mockIsIntegrationAllowed,
@@ -38,12 +33,7 @@ const {
     mockGetConnection: vi.fn(),
     mockGetProviderConfig: vi.fn(),
     mockGetProvider: vi.fn(),
-    mockGetOtpSettings: vi.fn(),
-    mockRequestOtpCode: vi.fn(),
-    mockWaitForOtpCode: vi.fn(),
-    mockVerifyOtpAndExchangeToken: vi.fn(),
-    mockCreateChallenge: vi.fn(),
-    mockCleanupChallenge: vi.fn(),
+    mockExecuteOtpLogin: vi.fn(),
     mockErrResFromNangoErr: vi.fn(),
     mockReport: vi.fn(),
     mockIsIntegrationAllowed: vi.fn(),
@@ -79,22 +69,13 @@ vi.mock('@nangohq/logs', () => ({
 vi.mock('@nangohq/shared', async () => {
     const actual: typeof SharedModule = await vi.importActual('@nangohq/shared');
 
-    class MockOtpChallengeStore {
-        createChallenge = mockCreateChallenge;
-        cleanupChallenge = mockCleanupChallenge;
-    }
-
     return {
         ...actual,
         ErrorSourceEnum: { PLATFORM: 'platform' },
         LogActionEnum: { AUTH: 'auth' },
         otpClient: {
             ...actual.otpClient,
-            getOtpSettings: mockGetOtpSettings,
-            requestOtpCode: mockRequestOtpCode,
-            waitForOtpCode: mockWaitForOtpCode,
-            verifyOtpAndExchangeToken: mockVerifyOtpAndExchangeToken,
-            OtpChallengeStore: MockOtpChallengeStore
+            executeOtpLogin: mockExecuteOtpLogin
         },
         configService: {
             getProviderConfig: mockGetProviderConfig
@@ -183,41 +164,13 @@ describe('postPublicOtpAuthorization', () => {
         mockGetKVStore.mockResolvedValue({});
         mockGetProviderConfig.mockResolvedValue({ id: 1, unique_key: 'test-otp', provider: 'test-otp', custom: {} });
         mockGetProvider.mockReturnValue({ auth_mode: 'OTP', display_name: 'OTP', docs: '' });
-        mockGetOtpSettings.mockReturnValue(
-            Ok({
-                channel: 'sms',
-                providerId: 'sms-gate',
-                transportMode: 'webhook_and_poll',
-                timeoutMs: 60_000,
-                pollIntervalMs: 3_000,
-                clockSkewMs: 10_000,
-                otpPattern: '\\b(\\d{4,8})\\b',
-                clientConfig: {}
-            })
-        );
-        mockCreateChallenge.mockResolvedValue(
-            Ok({
-                challengeId: 'ch-1',
-                environmentId: 10,
-                providerConfigKey: 'test-otp',
-                connectionId: 'conn-1',
-                channel: 'sms',
-                providerId: 'sms-gate',
-                recipient: '+14155550100',
-                requestedAtMs: Date.now(),
-                expiresAtMs: Date.now() + 60_000,
-                status: 'pending'
-            })
-        );
-        mockRequestOtpCode.mockResolvedValue(Ok(undefined));
-        mockWaitForOtpCode.mockResolvedValue(Ok('123456'));
-        mockVerifyOtpAndExchangeToken.mockResolvedValue(
+        mockExecuteOtpLogin.mockResolvedValue(
             Ok({
                 type: 'OTP',
                 raw: {},
                 channel: 'sms',
                 recipient: '+14155550100',
-                token: 'tok-abc'
+                _cookies: 'session=s1'
             })
         );
         mockUpsertAuthConnection.mockResolvedValue([
@@ -227,7 +180,6 @@ describe('postPublicOtpAuthorization', () => {
             }
         ]);
         mockValidateConnection.mockResolvedValue(Ok(undefined));
-        mockCleanupChallenge.mockResolvedValue(undefined);
     });
 
     it('rejects invalid request body with 400', async () => {
@@ -245,43 +197,38 @@ describe('postPublicOtpAuthorization', () => {
         expect(send).toHaveBeenCalledWith({ error: { code: 'invalid_auth_mode' } });
     });
 
-    it('rejects unsupported stream transport before creating challenge or requesting OTP', async () => {
-        mockGetOtpSettings.mockReturnValueOnce(
-            Ok({
-                channel: 'email',
-                providerId: 'imap',
-                transportMode: 'stream',
-                timeoutMs: 60_000,
-                pollIntervalMs: 3_000,
-                clockSkewMs: 10_000,
-                otpPattern: '\\b(\\d{4,8})\\b',
-                clientConfig: {}
-            })
-        );
-        const { req, res } = makeReqRes({ recipient: 'alice@example.com' });
-        await postPublicOtpAuthorization(req, res, vi.fn());
-        expect(mockErrResFromNangoErr).toHaveBeenCalledWith(res, expect.objectContaining({ type: 'unsupported_otp_transport' }));
-        expect(mockCreateChallenge).not.toHaveBeenCalled();
-        expect(mockRequestOtpCode).not.toHaveBeenCalled();
-        expect(mockCleanupChallenge).not.toHaveBeenCalled();
-    });
-
-    it('returns conflict error via errorManager and skips cleanup when no challenge created', async () => {
+    it('forwards OTP login errors from executeOtpLogin via errorManager', async () => {
         const conflictErr = { type: 'otp_challenge_conflict', status: 409, message: 'conflict' };
-        mockCreateChallenge.mockResolvedValue(Err(conflictErr));
+        mockExecuteOtpLogin.mockResolvedValueOnce(Err(conflictErr));
         const { req, res } = makeReqRes({ recipient: '+14155550100' });
         await postPublicOtpAuthorization(req, res, vi.fn());
         expect(mockErrResFromNangoErr).toHaveBeenCalledWith(res, conflictErr);
-        expect(mockCleanupChallenge).not.toHaveBeenCalled();
+        expect(mockUpsertAuthConnection).not.toHaveBeenCalled();
     });
 
-    it('completes happy path, stores connection, and cleans up challenge', async () => {
+    it('delegates to executeOtpLogin, persists returned credentials, and emits hooks', async () => {
         const { req, res, status, send } = makeReqRes({ recipient: '+14155550100' });
         await postPublicOtpAuthorization(req, res, vi.fn());
+        expect(mockExecuteOtpLogin).toHaveBeenCalledTimes(1);
+        expect(mockExecuteOtpLogin).toHaveBeenCalledWith(
+            expect.objectContaining({
+                environmentId: 10,
+                connectionId: 'conn-1',
+                recipient: '+14155550100',
+                signal: expect.any(AbortSignal)
+            })
+        );
         expect(status).toHaveBeenCalledWith(200);
         expect(send).toHaveBeenCalledWith({ connectionId: 'conn-1', providerConfigKey: 'test-otp' });
-        expect(mockUpsertAuthConnection).toHaveBeenCalledTimes(1);
+        expect(mockUpsertAuthConnection).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({
+                connectionConfig: expect.objectContaining({
+                    otp_channel: 'sms',
+                    otp_recipient: '+14155550100'
+                })
+            })
+        );
         expect(mockConnectionCreated).toHaveBeenCalledTimes(1);
-        expect(mockCleanupChallenge).toHaveBeenCalledTimes(1);
     });
 });
