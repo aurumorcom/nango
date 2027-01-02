@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { logContextGetter } from '@nangohq/logs';
 
-import { extractResponseHeaderValues, loggedFetch, mergeCookieHeaders, parseEarliestCookieExpiration } from './http.js';
+import { applyResponseCookies, extractResponseHeaderValues, getScopedCookieHeader, loggedFetch, mergeCookieHeaders, parseEarliestCookieExpiration, restoreCookieJar } from './http.js';
 
 import type { BufferTransport } from '@nangohq/logs';
 import type { AddressInfo } from 'node:net';
@@ -460,6 +460,18 @@ describe('loggedFetch', () => {
 });
 
 describe('cookie & header utilities', () => {
+    it('enforces cookie scope and removes deleted cookies when restoring a session', () => {
+        const jar = restoreCookieJar();
+        const url = 'https://example.com/auth/login';
+        expect(applyResponseCookies(jar, { 'Set-Cookie': ['session=one; Secure; Path=/', 'csrf=two; Secure; Path=/auth'] }, url)).toBe(true);
+        const serialized = JSON.stringify(jar.serializeSync());
+        expect(getScopedCookieHeader(serialized, 'https://example.com/api')).toBe('session=one');
+        expect(getScopedCookieHeader(serialized, 'https://other.example.com/auth')).toBe('');
+        expect(getScopedCookieHeader(serialized, 'http://example.com/auth')).toBe('');
+        expect(applyResponseCookies(jar, { 'set-cookie': 'session=old; Max-Age=0; Path=/' }, url)).toBe(false);
+        expect(jar.getCookieStringSync('https://example.com/api')).toBe('');
+        expect(extractResponseHeaderValues({ 'Set-Cookie': ['a=1', 'a=old; Max-Age=0'], 'X-Custom': 'value' }, ['set-cookie', 'x-custom'])).toEqual({ 'x-custom': 'value' });
+    });
     it('extractResponseHeaderValues handles multiple set-cookie headers and values containing =', () => {
         const result = extractResponseHeaderValues(
             {

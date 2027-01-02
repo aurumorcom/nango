@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 
 import FormData from 'form-data';
+import { CookieJar } from 'tough-cookie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getProvider } from '@nangohq/providers';
@@ -2483,6 +2484,13 @@ describe('buildProxyHeaders TWO_STEP', () => {
 });
 
 describe('OTP proxy auth headers', () => {
+    function makeCookieJar(cookies: string[]): string {
+        const jar = new CookieJar();
+        for (const cookie of cookies) {
+            jar.setCookieSync(cookie, 'https://valmo.example.com/');
+        }
+        return JSON.stringify(jar.serializeSync());
+    }
     const otpBase = {
         auth_mode: 'OTP' as const,
         display_name: 'Valmo',
@@ -2503,7 +2511,8 @@ describe('OTP proxy auth headers', () => {
                 channel: 'sms',
                 recipient: '+14155550100',
                 token: 'ignored-token',
-                _cookies: 'csrf=1; session=s1'
+                _cookies: 'csrf=1; session=s1',
+                cookie_jar: makeCookieJar(['csrf=1', 'session=s1'])
             }
         });
         const headers = buildProxyHeaders({ config, url: 'https://valmo.example.com/api', connection });
@@ -2515,7 +2524,7 @@ describe('OTP proxy auth headers', () => {
         const config = getDefaultProxy({
             provider: {
                 ...otpBase,
-                proxy: { base_url: 'https://valmo.example.com' }
+                proxy: { base_url: 'https://valmo.example.com', headers: { 'x-token': '${accessToken}' } }
             }
         });
         const connection = getTestConnection({
@@ -2524,7 +2533,8 @@ describe('OTP proxy auth headers', () => {
                 raw: {},
                 channel: 'sms',
                 recipient: '+14155550100',
-                _cookies: 'session=s2'
+                _cookies: 'session=s2',
+                cookie_jar: makeCookieJar(['session=s2'])
             }
         });
         const headers = buildProxyHeaders({ config, url: 'https://valmo.example.com/api', connection });

@@ -1,3 +1,5 @@
+import { Cookie, CookieJar } from 'tough-cookie';
+
 import { Err, Ok, redactHeaders, redactObjectOrString, redactURL } from '@nangohq/utils';
 
 import { NangoInternalError } from './error.js';
@@ -192,11 +194,11 @@ export async function loggedFetch<TBody>(
  */
 export function extractResponseHeaderValues(headers: Record<string, any>, entries: string[]): Record<string, string> {
     const result: Record<string, string> = {};
-    const cookiePairs: string[] = [];
+    const cookiePairs = new Map<string, string>();
 
     for (const headerName of entries) {
         const normalized = headerName.toLowerCase();
-        const value = headers[normalized];
+        const value = getHeaderCaseInsensitive(headers, normalized);
         if (!value) {
             continue;
         }
@@ -204,14 +206,23 @@ export function extractResponseHeaderValues(headers: Record<string, any>, entrie
         if (normalized === 'set-cookie') {
             const cookies = Array.isArray(value) ? value : [value];
             for (const cookie of cookies) {
-                const [pair] = (cookie as string).split(';');
+                const parsed = typeof cookie === 'string' ? Cookie.parse(cookie) : undefined;
+                if (!parsed) {
+                    continue;
+                }
+                if ((parsed.expiryTime() ?? Infinity) <= Date.now()) {
+                    cookiePairs.delete(parsed.key);
+                    delete result[parsed.key];
+                    continue;
+                }
+                const pair = parsed.cookieString();
                 if (pair) {
                     const eqIdx = pair.indexOf('=');
                     if (eqIdx > 0) {
                         const cookieName = pair.slice(0, eqIdx).trim();
                         const cookieValue = pair.slice(eqIdx + 1).trim();
                         result[cookieName] = cookieValue;
-                        cookiePairs.push(`${cookieName}=${cookieValue}`);
+                        cookiePairs.set(cookieName, cookieValue);
                     }
                 }
             }
@@ -220,8 +231,8 @@ export function extractResponseHeaderValues(headers: Record<string, any>, entrie
         }
     }
 
-    if (cookiePairs.length > 0) {
-        result['_cookies'] = cookiePairs.join('; ');
+    if (cookiePairs.size > 0) {
+        result['_cookies'] = Array.from(cookiePairs, ([name, value]) => `${name}=${value}`).join('; ');
     }
     return result;
 }
@@ -323,4 +334,33 @@ export function parseEarliestCookieExpiration(headers: Record<string, any> | und
     }
 
     return earliestMs !== undefined ? new Date(earliestMs) : undefined;
+}
+
+/** Restore scoped session state; never infer scope from a flattened Cookie header. */
+export function restoreCookieJar(serialized?: string): CookieJar {
+    return serialized ? CookieJar.deserializeSync(serialized) : new CookieJar();
+}
+
+export function applyResponseCookies(jar: CookieJar, headers: Record<string, unknown> | undefined, url: string, destinationUrl = url): boolean {
+    const value = headers && getHeaderCaseInsensitive(headers, 'set-cookie');
+    const issued = new Map<string, string>();
+    for (const header of Array.isArray(value) ? value : [value]) {
+        if (typeof header !== 'string') {
+            continue;
+        }
+        const cookie = jar.setCookieSync(header, url, { ignoreError: true });
+        if (cookie) {
+            const key = JSON.stringify([cookie.domain, cookie.path, cookie.key]);
+            if ((cookie.expiryTime() ?? Infinity) > Date.now() && cookie.value) {
+                issued.set(key, cookie.value);
+            } else {
+                issued.delete(key);
+            }
+        }
+    }
+    return jar.getCookiesSync(destinationUrl).some((cookie) => issued.get(JSON.stringify([cookie.domain, cookie.path, cookie.key])) === cookie.value);
+}
+
+export function getScopedCookieHeader(serialized: string, url: string): string {
+    return restoreCookieJar(serialized).getCookieStringSync(url);
 }

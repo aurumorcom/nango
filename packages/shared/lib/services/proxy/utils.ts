@@ -14,6 +14,7 @@ import {
     interpolateIfNeeded,
     interpolateProxyUrlParts
 } from '../../utils/utils.js';
+import { getScopedCookieHeader } from '../../utils/http.js';
 import { getProvider } from '../providers.js';
 import { signAwsSigV4Request } from './aws-sigv4.js';
 import { buildUnverifiedHttpsAgent } from './outbound-policy.js';
@@ -730,6 +731,16 @@ export function buildProxyHeaders({
 }): Record<string, string> {
     let headers: Record<Lowercase<string>, string> = {};
 
+    if (connection.credentials.type === 'OTP' && connection.credentials.cookie_jar) {
+        connection = {
+            ...connection,
+            credentials: { ...connection.credentials, _cookies: getScopedCookieHeader(connection.credentials.cookie_jar, url) || undefined }
+        };
+    } else if (connection.credentials.type === 'OTP' && connection.credentials._cookies) {
+        // Legacy flattened cookies have no trustworthy destination scope; require re-authentication.
+        throw new ProxyError('unsupported_auth', 'OTP cookie credentials require re-authentication');
+    }
+
     switch (connection.credentials.type) {
         case 'BASIC': {
             headers['authorization'] = `Basic ${Buffer.from(`${connection.credentials.username}:${connection.credentials.password ?? ''}`).toString('base64')}`;
@@ -821,8 +832,9 @@ export function buildProxyHeaders({
                 config.provider.proxy.headers &&
                 Object.entries(config.provider.proxy.headers).some(
                     ([key, header]) =>
-                        (key.toLowerCase() === 'cookie' && typeof header === 'string' && header.includes('${credentials._cookies}')) ||
-                        (typeof header === 'string' && header.includes('${accessToken}'))
+                        (key.toLowerCase() === 'cookie' && typeof header === 'string' && header.includes('${credentials._cookies}') &&
+                            connection.credentials.type === 'OTP' && Boolean(connection.credentials._cookies)) ||
+                        (typeof header === 'string' && header.includes('${accessToken}') && connection.credentials.type === 'OTP' && Boolean(connection.credentials.token))
                 );
 
             if (hasCustomAuthHeader) {
@@ -934,8 +946,20 @@ export function buildProxyHeaders({
                     headers[key] = interpolateIfNeeded(value, { accessToken: connection.credentials.token || '' });
                     break;
                 }
-                case 'TWO_STEP':
                 case 'OTP': {
+                    if ((value.includes('${accessToken}') && !connection.credentials.token) ||
+                        (value.includes('${credentials._cookies}') && !connection.credentials._cookies)) {
+                        break;
+                    }
+                    headers[key] = interpolateIfNeeded(value, {
+                        accessToken: connection.credentials.token || '',
+                        credentials: connection.credentials,
+                        ...stableReplacers,
+                        ...baseReplacers
+                    });
+                    break;
+                }
+                case 'TWO_STEP': {
                     headers[key] = interpolateIfNeeded(value, {
                         accessToken: connection.credentials.token || '',
                         credentials: connection.credentials,

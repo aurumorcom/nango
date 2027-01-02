@@ -256,6 +256,8 @@ export interface OtpCredentials extends CredentialsCommon {
     token?: string | undefined;
     refresh_token?: string | undefined;
     _cookies?: string | undefined;
+    cookie_jar?: string | undefined;
+    login_params?: Record<string, string> | undefined;
     headers?: Record<string, string> | undefined;
     expires_at?: Date | undefined;
 }
