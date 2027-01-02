@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { logContextGetter } from '@nangohq/logs';
 
-import { loggedFetch } from './http.js';
+import { extractResponseHeaderValues, loggedFetch, mergeCookieHeaders, parseEarliestCookieExpiration } from './http.js';
 
 import type { BufferTransport } from '@nangohq/logs';
 import type { AddressInfo } from 'node:net';
@@ -456,5 +456,49 @@ describe('loggedFetch', () => {
                 }
             );
         });
+    });
+});
+
+describe('cookie & header utilities', () => {
+    it('extractResponseHeaderValues handles multiple set-cookie headers and values containing =', () => {
+        const result = extractResponseHeaderValues(
+            {
+                'set-cookie': ['session=abc==; HttpOnly; Path=/', 'csrf=xyz123; Secure'],
+                'x-custom': 'val-1'
+            },
+            ['Set-Cookie', 'x-custom']
+        );
+        expect(result).toEqual({
+            session: 'abc==',
+            csrf: 'xyz123',
+            _cookies: 'session=abc==; csrf=xyz123',
+            'x-custom': 'val-1'
+        });
+    });
+
+    it('mergeCookieHeaders merges disjoint cookies, overwrites rotated ones, and skips malformed parts', () => {
+        expect(mergeCookieHeaders('csrf=1; session=old', 'invalid-segment; session=new==; other=2')).toBe('csrf=1; session=new==; other=2');
+        expect(mergeCookieHeaders(undefined, '')).toBeUndefined();
+    });
+
+    it('parseEarliestCookieExpiration prefers Max-Age over Expires and ignores deletion cookies', () => {
+        const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+        const soonExpires = new Date(nowMs + 60_000).toUTCString();
+        const laterExpires = new Date(nowMs + 3_600_000).toUTCString();
+
+        const expiry = parseEarliestCookieExpiration(
+            {
+                'Set-Cookie': [
+                    `cleared=0; Max-Age=0; Expires=${laterExpires}`,
+                    'past=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+                    `a=1; Max-Age=120; Expires=${soonExpires}`,
+                    `b=2; Expires=${laterExpires}`,
+                    'c=3; HttpOnly'
+                ]
+            },
+            nowMs
+        );
+        // Max-Age=120 overrides Expires=+60s on cookie `a`; deletion cookies `cleared` and `past` are ignored
+        expect(expiry?.getTime()).toBe(nowMs + 120_000);
     });
 });

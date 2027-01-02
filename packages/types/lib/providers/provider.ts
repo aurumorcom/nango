@@ -306,6 +306,9 @@ export interface ProviderOtpConfig {
         token_expiration_strategy?: 'expireAt' | 'expireIn' | undefined;
         refresh_token?: string | undefined;
     };
+    token_response_headers?: string[] | undefined;
+    session_ttl_seconds?: number | undefined;
+    auto_relogin?: boolean | undefined;
     proxy_header_authorization?: string | undefined;
 }
 

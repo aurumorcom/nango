@@ -813,13 +813,29 @@ export function buildProxyHeaders({
             break;
         }
         case 'OTP': {
+            const hasCustomAuthHeader =
+                config.provider &&
+                'proxy' in config.provider &&
+                config.provider.proxy &&
+                'headers' in config.provider.proxy &&
+                config.provider.proxy.headers &&
+                Object.entries(config.provider.proxy.headers).some(
+                    ([key, header]) =>
+                        (key.toLowerCase() === 'cookie' && typeof header === 'string' && header.includes('${credentials._cookies}')) ||
+                        (typeof header === 'string' && header.includes('${accessToken}'))
+                );
+
+            if (hasCustomAuthHeader) {
+                break;
+            }
+
             const customHeader = config.provider && 'otp' in config.provider ? config.provider.otp?.proxy_header_authorization : undefined;
-            if (connection.credentials.token) {
-                if (customHeader) {
-                    headers[customHeader.toLowerCase()] = connection.credentials.token;
-                } else {
-                    headers['authorization'] = `Bearer ${connection.credentials.token}`;
-                }
+            if (customHeader && connection.credentials.token) {
+                headers[customHeader.toLowerCase() as Lowercase<string>] = connection.credentials.token;
+            } else if (connection.credentials._cookies) {
+                headers['cookie'] = connection.credentials._cookies;
+            } else if (connection.credentials.token) {
+                headers['authorization'] = `Bearer ${connection.credentials.token}`;
             }
             break;
         }
@@ -918,7 +934,8 @@ export function buildProxyHeaders({
                     headers[key] = interpolateIfNeeded(value, { accessToken: connection.credentials.token || '' });
                     break;
                 }
-                case 'TWO_STEP': {
+                case 'TWO_STEP':
+                case 'OTP': {
                     headers[key] = interpolateIfNeeded(value, {
                         accessToken: connection.credentials.token || '',
                         credentials: connection.credentials,

@@ -6,6 +6,7 @@ import { Err, FixedSizeMap, getLogger, metrics, Ok } from '@nangohq/utils';
 
 import { decode as decodeJwt } from '../../../auth/jwt.js';
 import providerClient from '../../../clients/provider.client.js';
+import { envs } from '../../../env.js';
 import { NangoError } from '../../../utils/error.js';
 import { isTokenExpired } from '../../../utils/utils.js';
 import connectionService from '../../connection.service.js';
@@ -452,8 +453,8 @@ export async function refreshCredentialsIfNeeded({
         // - It could also be unsafe in case of a Redis crash.
         let lock: Lock | null = null;
         try {
-            const ttlInMs = 10000;
-            const acquisitionTimeoutMs = ttlInMs * 1.2; // giving some extra time for the lock to be released
+            const ttlInMs = getRefreshLockTtlMs(provider, providerConfig);
+            const acquisitionTimeoutMs = Math.min(ttlInMs * 1.2, 210_000); // giving some extra time for the lock to be released
 
             let connectionToRefresh: DBConnectionDecrypted;
             try {
@@ -714,4 +715,24 @@ export async function shouldRefreshCredentials({
     }
 
     return { should: true, reason: 'expired' };
+}
+
+const DEFAULT_REFRESH_LOCK_TTL_MS = 10_000;
+const MAX_OTP_TIMEOUT_MS = 180_000;
+const OTP_LOCK_TTL_BUFFER_MS = 15_000;
+
+function getRefreshLockTtlMs(provider: RefreshableProvider, providerConfig: ProviderConfig): number {
+    if (provider.auth_mode !== 'OTP' || provider.otp?.auto_relogin !== true) {
+        return DEFAULT_REFRESH_LOCK_TTL_MS;
+    }
+
+    const rawTimeout = providerConfig.custom?.['otpTimeoutMs']
+        ? Number(providerConfig.custom['otpTimeoutMs'])
+        : (provider.otp.timeout_ms ?? envs.NANGO_OTP_DEFAULT_TIMEOUT_MS);
+    const otpTimeoutMs =
+        Number.isFinite(rawTimeout) && rawTimeout > 0
+            ? Math.min(rawTimeout, MAX_OTP_TIMEOUT_MS)
+            : Math.min(envs.NANGO_OTP_DEFAULT_TIMEOUT_MS, MAX_OTP_TIMEOUT_MS);
+
+    return Math.max(DEFAULT_REFRESH_LOCK_TTL_MS, otpTimeoutMs + OTP_LOCK_TTL_BUFFER_MS);
 }
